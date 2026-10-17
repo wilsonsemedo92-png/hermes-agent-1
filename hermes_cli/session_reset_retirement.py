@@ -35,6 +35,10 @@ def retired_reset_policy(config: Any) -> Optional[tuple[str, str]]:
 
 def reset_plugin_enabled() -> bool:
     """Whether the restoring plugin is installed and enabled in this process's plugin set."""
+    # Wroom: idle/daily resets are applied by built-in gateway/wroom_session_reset.py (no plugin).
+    import importlib.util
+    if importlib.util.find_spec("gateway.wroom_session_reset") is not None:
+        return True
     from hermes_cli.plugins import discover_plugins, get_plugin_manager
     discover_plugins()
     return any(p["name"] == PLUGIN_NAME and p["enabled"] for p in get_plugin_manager().list_plugins())
