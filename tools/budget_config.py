@@ -9,6 +9,14 @@ from agent.model_metadata import CHARS_PER_TOKEN
 # Never overridden; read_file=inf prevents infinite persist->read->persist loops.
 PINNED_THRESHOLDS: dict[str, float] = {"read_file": float("inf")}
 
+# --- Wroom ---
+# A canonical brief read from Notion must reach the model INLINE (a spilled file gives
+# the agent a 1 500-char preview, and dispatch then happens on a truncated document).
+# The reference brief measures 100 375 chars vs upstream's 100 000 cap. MCP tool names
+# are dynamic (``mcp_<server>_API_get_block_children``) so match on the suffix.
+_WROOM_BRIEF_TOOL_SUFFIX: str = "api_get_block_children"
+WROOM_BRIEF_INLINE_BUDGET_CHARS: int = 120_000
+
 # Single source of truth for the defaults; tool_result_storage.py imports these.
 DEFAULT_RESULT_SIZE_CHARS: int = 100_000
 DEFAULT_TURN_BUDGET_CHARS: int = 200_000
@@ -64,6 +72,9 @@ class BudgetConfig:
         """
         if tool_name in PINNED_THRESHOLDS:
             return PINNED_THRESHOLDS[tool_name]
+        # Wroom: keep a complete Notion brief inline (after upstream pins, before caps).
+        if tool_name.lower().endswith(_WROOM_BRIEF_TOOL_SUFFIX):
+            return max(WROOM_BRIEF_INLINE_BUDGET_CHARS, self.default_result_size)
         if tool_name in self.tool_overrides:
             return self.tool_overrides[tool_name]
         if tool_name.startswith(MCP_TOOL_PREFIX):

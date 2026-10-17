@@ -707,6 +707,31 @@ def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
     return redacted
 
 
+# ── Wroom delta — reply-header trimming ────────────────────────────────────
+_REPLY_HEADER_ANNOUNCED: set = set()
+
+
+def _gateway_reply_header() -> str:
+    """``gateway.reply_header`` of the profile handling this turn (read per call: the loader
+    follows the per-profile home and has its own cache)."""
+    return str(cfg_get(_load_gateway_config(), "gateway", "reply_header", default="") or "").strip()
+
+
+def _gateway_trim_reply_preamble(platform: Any, text: str) -> str:
+    """Cut pre-header narration from a reply about to reach a human surface (delivery only)."""
+    if not text or _gateway_surface_passes_raw_text(platform):
+        return text
+    header = _gateway_reply_header()
+    if not header:
+        return text
+    key = "%s\0%s" % (get_hermes_home(), header)
+    if key not in _REPLY_HEADER_ANNOUNCED:
+        _REPLY_HEADER_ANNOUNCED.add(key)
+        logger.info("Reply-header trim armed for this profile: %r", header)
+    from gateway.response_filters import strip_text_before_reply_header
+    return strip_text_before_reply_header(text, header)
+
+
 def _prepare_gateway_status_message(platform: Any, event_type: str, message: str, chat_type: Any = "dm") -> Optional[str]:
     """Filter/sanitize agent status callbacks before platform delivery.
 

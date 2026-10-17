@@ -383,3 +383,38 @@ def is_partial_silence_marker(text: Any) -> bool:
         c and any(marker.startswith(c) for marker in LIVE_GATEWAY_SILENT_MARKERS)
         for c in _canonical_silence_candidates(text)
     )
+
+
+# ── Wroom delta — reply-header trimming ────────────────────────────────────
+# Small models narrate tool use before the mandated header ("[Santé]" on perso-sante).
+# The gateway trims it at the delivery boundary only; session history keeps the full text.
+import logging as _wroom_logging
+
+_wroom_logger = _wroom_logging.getLogger(__name__)
+
+
+def strip_text_before_reply_header(text: Any, header: str) -> Any:
+    """Drop narration emitted before the configured reply header (must open a line, prefix
+    must be non-blank); every cut is logged with what it removed."""
+    if not header or not isinstance(text, str) or not text:
+        return text
+    index, cursor = -1, 0
+    while True:
+        found = text.find(header, cursor)
+        if found < 0:
+            break
+        if found == 0 or text[found - 1] == "\n":
+            index = found
+            break
+        cursor = found + 1
+    if index <= 0:
+        return text
+    prefix = text[:index]
+    if not prefix.strip():
+        return text
+    trimmed = text[index:].strip()
+    if not trimmed:
+        return text
+    _wroom_logger.info("Reply-header trim: dropped %d chars before %r: %r",
+                       len(prefix), header, prefix.strip()[:300])
+    return trimmed

@@ -126,6 +126,9 @@ class GatewayBackgroundMixin:
             # Fresh conversation, so history_offset=0: every message in the run belongs to this turn.
             if response:
                 response = repair_explicit_computer_use_media_paths(response, result.get("messages", []))
+                # Wroom: background lane never reaches the shared trimmer.
+                from gateway.run import _gateway_trim_reply_preamble
+                response = _gateway_trim_reply_preamble(source.platform, response)
 
             preview = prompt[:60] + ("..." if len(prompt) > 60 else "")
             header = t("gateway.background.complete_header", preview=preview)

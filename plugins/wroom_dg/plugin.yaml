@@ -1,0 +1,11 @@
+name: wroom_dg
+version: 1.0.0
+description: "Réflexe DG déterministe + outil consult_dg pour Hermeson. (a) hook pre_gateway_dispatch : sur sujet métier sensible (légal/pricing/annulation/reversement/paiement/prod/sécurité/archi/doctrine), consulte le DG (Clawdcodson) via /consult loopback en Python direct et fusionne l'avis dans le message AVANT réponse — déterministe, hors décision Mistral, zéro shell. (b) outil consult_dg(question, context) à args plain-string, remplace le script shell consult-dg.sh que Mistral manglait (heredoc FR cassait le JSON). Fail-open : DG injoignable -> message passe + échelle de secours SOUL."
+author: Wroom (Clawdcodson DG)
+kind: standalone
+platforms:
+  - linux
+provides_tools:
+  - consult_dg
+hooks:
+  - pre_gateway_dispatch

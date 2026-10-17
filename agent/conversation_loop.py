@@ -1710,6 +1710,15 @@ def _run_conversation_turn(
     agent._auth_pool_refresh_counts = {}
     agent._last_turn_usage = None
 
+    # --- Wroom --- complexity router (PILOT), gated by HERMES_COMPLEXITY_ROUTER=1 (Tech).
+    try:
+        import os as _cx_os
+        if _cx_os.environ.get("HERMES_COMPLEXITY_ROUTER") == "1":
+            from agent.complexity_router import route as _cx_route
+            _cx_route(agent, getattr(_ctx, "original_user_message", None))
+    except Exception as _cx_exc:
+        logger.warning("complexity_router failed: %s", _cx_exc)
+
     s = _LoopState(
         system_message=system_message, moa_config=moa_config,
         max_compression_attempts=getattr(agent, "max_compression_attempts", 3),

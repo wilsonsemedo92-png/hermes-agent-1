@@ -385,6 +385,17 @@ class TestRenderDeliveryExtra:
         assert result["pr_number"] == "7"
         assert result["static"] == 42  # non-string left as-is
 
+    def test_render_delivery_extra_keeps_empty_string(self):
+        """Empty deliver_extra strings must NOT become the default webhook body."""
+        adapter = _make_adapter()
+        extra = {"chat_id": 605864352, "thread_id": "", "label": "plain"}
+        payload = {"event_type": "cursor_result", "text": "hi"}
+        result = adapter._render_delivery_extra(extra, payload)
+        assert result["chat_id"] == 605864352
+        assert result["thread_id"] == ""
+        assert result["label"] == "plain"
+        assert not str(result["thread_id"]).startswith("Webhook event")
+
 
 # ===================================================================
 # Event filtering

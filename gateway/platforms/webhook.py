@@ -962,8 +962,11 @@ class WebhookAdapter(BasePlatformAdapter):
         return _TEMPLATE_KEY_RE.sub(_resolve, template)
 
     def _render_delivery_extra(self, extra: dict, payload: dict) -> dict:
-        """Render delivery_extra template values with payload data."""
-        return {key: self._render_prompt(value, payload, "", "") if isinstance(value, str) else value
+        """Render delivery_extra template values with payload data.
+
+        Wroom (cursor-result fix): only strings containing ``{...}`` are rendered; ``""`` would
+        otherwise fall through to the default body and poison ``thread_id`` for Telegram."""
+        return {key: self._render_prompt(value, payload, "", "") if isinstance(value, str) and "{" in value else value
                 for key, value in extra.items()}
 
     # --- Response delivery ---

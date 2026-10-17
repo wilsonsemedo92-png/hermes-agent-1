@@ -177,7 +177,10 @@ class TurnFacadeMixin:
             if task_started:
                 task_finished = True
                 finish_task_run(**task_context, result=result)
-            return result
+            # --- Wroom --- rescue unusable provider results (empty/odd shapes) without
+            # touching healthy ones (normalizer returns the same object when usable).
+            from agent.result_normalizer import normalize_model_result
+            return normalize_model_result(result) if isinstance(result, dict) else result
         except BaseException as exc:
             if isinstance(exc, (KeyboardInterrupt, InterruptedError)) or (
                 type(exc).__name__ == "CancelledError"
@@ -225,6 +228,6 @@ class TurnFacadeMixin:
 
     def chat(self, message: str, stream_callback: Optional[callable] = None) -> str:
         """Final response string of one turn; ``stream_callback`` receives each text delta."""
-        return self.run_conversation(message, stream_callback=stream_callback)["final_response"]
+        return self.run_conversation(message, stream_callback=stream_callback).get("final_response", "")
 
     _run_codex_app_server_turn = _forward("agent.codex_runtime", "run_codex_app_server_turn")

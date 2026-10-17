@@ -1,6 +1,7 @@
 """Custom / Ollama (local) provider profile: any endpoint registered as
 provider="custom" (Ollama, vLLM, llama.cpp, GLM-5.2 on ARK, …)."""
 
+import copy
 from typing import Any
 from urllib.parse import urlparse
 
@@ -29,6 +30,40 @@ def _looks_like_ollama_endpoint(base_url: str | None) -> bool:
 
 class CustomProfile(ProviderProfile):
     """Custom/Ollama local provider — think=false and num_ctx support."""
+
+    # --- Wroom ---
+    def prepare_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Strip provider-specific replay fields rejected by strict custom endpoints
+        (Mistral answers HTTP 422 on reasoning_content / extra_content)."""
+        needs_clean = False
+        for msg in messages or []:
+            if not isinstance(msg, dict):
+                continue
+            if "reasoning_content" in msg or "reasoning" in msg or "reasoning_details" in msg:
+                needs_clean = True
+                break
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list) and any(
+                isinstance(tc, dict) and ("extra_content" in tc or "provider_data" in tc or "model_extra" in tc)
+                for tc in tool_calls
+            ):
+                needs_clean = True
+                break
+        if not needs_clean:
+            return messages
+        cleaned = copy.deepcopy(messages)
+        for msg in cleaned:
+            if not isinstance(msg, dict):
+                continue
+            for k in ("reasoning_content", "reasoning", "reasoning_details"):
+                msg.pop(k, None)
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if isinstance(tc, dict):
+                        for k in ("extra_content", "provider_data", "model_extra"):
+                            tc.pop(k, None)
+        return cleaned
 
     def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...]:
         """The OpenAI-compat wire set, mirroring this profile's own chat-completions clamp.

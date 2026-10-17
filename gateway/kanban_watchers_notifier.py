@@ -416,8 +416,10 @@ def _fmt_completed(ev, n) -> tuple:
         wake_handoff = _first_line(str(payload_summary), 200)
     elif n.task and n.task.result:
         wake_handoff = _first_line(n.task.result, 160)
-    handoff = f"\n{wake_handoff}" if wake_handoff is not None else ""
-    return t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
+    # Wroom compact format (spec 20/08): no internal task id, short verdict + first useful line.
+    handoff = f"\nRésultat : {wake_handoff}" if wake_handoff is not None else ""
+    return (f"✔ {n.board_tag}{getattr(n, 'assignee_tag', '')}Kanban done — {n.title}{handoff}",
+            wake_handoff, None)
 
 
 def _fmt_review_requested(ev, n) -> tuple:
@@ -527,9 +529,12 @@ class _KanbanNotification:
         self.task_id = sub["task_id"]
         self.sub_profile = sub.get("notifier_profile") or ""
         self.title = (task.title if task else sub["task_id"])[:120]
-        self.board_tag = t("gateway.kanban.ping.board_tag", board=self.board_slug) if self.board_slug else ""
+        # Wroom: no ``[default]`` board tag (compact Kanban spec 20/08).
+        self.board_tag = (t("gateway.kanban.ping.board_tag", board=self.board_slug)
+                          if self.board_slug and self.board_slug != "default" else "")
         # Attribute the ping to the worker that did the work.
         tag = t("gateway.kanban.ping.assignee_tag", assignee=task.assignee) if task and task.assignee else ""
+        self.assignee_tag = tag
         self.head = t("gateway.kanban.ping.head", board_tag=self.board_tag, assignee_tag=tag, task_id=self.task_id)
         # The wake self-post path needs the key even when every event was skipped.
         self.sub_key = (sub["task_id"], sub["platform"], sub["chat_id"], sub.get("thread_id") or "")

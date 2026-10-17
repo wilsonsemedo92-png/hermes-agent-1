@@ -792,6 +792,10 @@ class GatewayTurnPersistenceMixin:
         if _intentional_silence:
             logger.info("Suppressing intentional silence marker for session %s", session_entry.session_id)
             response = ""
+        else:
+            # Wroom: delivery-only pre-header trim (transcript was persisted untrimmed above).
+            from gateway.run import _gateway_trim_reply_preamble
+            response = _gateway_trim_reply_preamble(source.platform, response)
 
         adapter = self._delivery_adapter_for(source)
         # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio.

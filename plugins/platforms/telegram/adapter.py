@@ -5201,6 +5201,18 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             "bots_require_mention", "TELEGRAM_BOTS_REQUIRE_MENTION", "false"
         )
 
+    def _telegram_group_only(self) -> bool:
+        """Per-profile: when set, ignore ALL DMs (group/forum only).
+
+        Wroom: lets pole Heads live only in the salon while Wilhelm/default
+        keep DMs. Reads ``group_only`` from config extra or
+        ``TELEGRAM_GROUP_ONLY`` env.
+        """
+        raw = self.config.extra.get("group_only")
+        if raw is None:
+            raw = os.getenv("TELEGRAM_GROUP_ONLY", "")
+        return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
     def _telegram_free_response_chats(self) -> set[str]:
         return self._extra_str_set("free_response_chats", "TELEGRAM_FREE_RESPONSE_CHATS")
 
@@ -5772,6 +5784,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         if self._is_own_message(message):
             return False
         if not self._is_group_chat(message):
+            if self._telegram_group_only():
+                return False
             return not self._is_ignored_root_dm(message, is_command=is_command)
         thread_id = self._effective_message_thread_id(message)
         if self._topic_gates_pass(thread_id, warn_non_numeric=True, message=message) is False:

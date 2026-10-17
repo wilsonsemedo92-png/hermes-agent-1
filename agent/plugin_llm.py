@@ -401,16 +401,67 @@ def _extract_usage(response: Any) -> PluginLlmUsage:
     )
 
 
+def _extract_json_blob(text: str) -> str:
+    """Wroom: first balanced JSON value embedded in ``text`` (string/escape aware), else ``""``."""
+    for start, ch in enumerate(text):
+        if ch not in ("{", "["):
+            continue
+        close_ch = "}" if ch == "{" else "]"
+        depth, in_str, escaped = 0, False, False
+        for i in range(start, len(text)):
+            c = text[i]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    in_str = False
+                continue
+            if c == '"':
+                in_str = True
+            elif c == ch:
+                depth += 1
+            elif c == close_ch:
+                depth -= 1
+                if depth == 0:
+                    candidate = text[start:i + 1]
+                    try:
+                        json.loads(candidate)
+                        return candidate
+                    except (json.JSONDecodeError, ValueError):
+                        break
+    return ""
+
+
 def _extract_text(response: Any) -> str:
     """Assistant text of an OpenAI-shaped response (string or text-part list content)."""
     try:
         content = getattr(response.choices[0].message, "content", None)
         if isinstance(content, str):
-            return content
-        if isinstance(content, list):
+            if content.strip():
+                return content
+        elif isinstance(content, list):
             texts = ((part.get("text") if part.get("type") == "text" else None)
                      if isinstance(part, dict) else getattr(part, "text", None) for part in content)
-            return "".join(t for t in texts if isinstance(t, str))
+            joined = "".join(t for t in texts if isinstance(t, str))
+            if joined.strip():
+                return joined
+    except (AttributeError, IndexError, TypeError):
+        pass
+    # --- Wroom --- DeepSeek thinking + JSON response_format: the answer can land in
+    # reasoning_content with an empty content. Fallback limited to JSON-ish payloads so a
+    # normal conversational turn never leaks its reasoning.
+    try:
+        msg = response.choices[0].message
+        reasoning = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None)
+        if isinstance(reasoning, str):
+            stripped = reasoning.strip()
+            if stripped and stripped[:1] in ("{", "["):
+                return stripped
+            blob = _extract_json_blob(stripped)
+            if blob:
+                return blob
     except (AttributeError, IndexError, TypeError):
         pass
     return ""

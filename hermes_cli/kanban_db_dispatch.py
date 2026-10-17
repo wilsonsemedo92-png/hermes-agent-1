@@ -82,9 +82,40 @@ DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
 
 _RESPAWN_GUARD_PR_URL_RE = re.compile(
-    r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
+    r"https?://github\.com/(?P<owner>[^/\s]+)/(?P<repo>[^/\s]+)/pull/(?P<number>\d+)",
     re.IGNORECASE,
 )
+_RESPAWN_GUARD_GH_TIMEOUT = 5  # seconds — dispatch tick is 60s
+
+
+def _pr_is_closed(owner: str, repo: str, number: str) -> Optional[bool]:
+    """Wroom: True iff the PR is confirmed closed/merged via ``gh``, False iff open, None if
+    unknown (gh missing/unauthed/timeout). Callers treat None as open (fail safe)."""
+    import shutil
+    if not shutil.which("gh"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["gh", "api", f"repos/{owner}/{repo}/pulls/{number}", "--jq", ".state"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=_RESPAWN_GUARD_GH_TIMEOUT, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    state = (proc.stdout or "").strip().strip('"')
+    if state not in ("open", "closed"):
+        return None
+    return state == "closed"
+
+
+def _comment_has_live_pr(body: str) -> bool:
+    """Wroom: a PR URL blocks a respawn unless that PR is confirmed closed/merged."""
+    for m in _RESPAWN_GUARD_PR_URL_RE.finditer(body or ""):
+        if _pr_is_closed(m["owner"], m["repo"], m["number"]) is not True:
+            return True
+    return False
 
 
 @dataclass
@@ -1647,7 +1678,7 @@ def check_respawn_guard(
     #    so the worker that opened the PR is still not re-spawned against it.
     pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
                                           cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
-                if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
+                if _comment_has_live_pr(_kb._lossy_text(c["body"]) or "")]
     if pr_times:
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(

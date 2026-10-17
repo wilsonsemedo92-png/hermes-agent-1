@@ -593,6 +593,16 @@ def get_read_block_error(path: str) -> Optional[str]:
                     break
             if reason:
                 break
+        # --- Wroom --- read-side guard for SSH key material (2026-07 incident).
+        if reason is None:
+            try:
+                ssh_dir = Path(os.path.realpath(os.path.join(str(Path.home()), ".ssh")))
+                resolved.relative_to(ssh_dir)
+                reason = "is inside ~/.ssh and may contain private key material. Cannot be read directly." + _DID_SUFFIX
+            except ValueError:
+                pass
+        if reason is None and resolved.suffix == ".pem":
+            reason = "has a .pem extension (private key material) and cannot be read directly." + _DID_SUFFIX
         if reason is None and is_project_env_basename(resolved.name):
             reason = (
                 "is a secret-bearing environment file and cannot be read to prevent credential "

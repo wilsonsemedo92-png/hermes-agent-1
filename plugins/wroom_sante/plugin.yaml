@@ -1,0 +1,9 @@
+name: wroom_sante
+version: 1.0.0
+description: "Outil consult_sante pour les Heads Hermes (Perso + Wilhelm). Rend Dr Robot (Head perso-sante, consult server loopback) consultable : l'agent appelle consult_sante(question, context) sur toute question santé/sport/récup/sommeil, récupère la réponse ancrée sur les vraies données Garmin+Apple de Wilson et la relaie. Outil seul (pas de réflexe pre_gateway_dispatch). Zéro shell, urllib stdlib, fail-open si le consult server est down."
+author: Wroom (Dr Robot / perso-sante)
+kind: standalone
+platforms:
+  - linux
+provides_tools:
+  - consult_sante

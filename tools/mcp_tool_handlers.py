@@ -830,6 +830,115 @@ def _render_call_tool_result(result, server_name: str, image_paths: Optional[lis
         return json.dumps({"result": text_result}, ensure_ascii=False)
 
 
+# ── Wroom: Notion complete-read ────────────────────────────────────────────
+# Notion's block-children endpoint is cursor-paginated (<=100 blocks). A
+# canonical brief must never be dispatched from only the first page: follow
+# every cursor and nested child, bounded, and fail explicitly instead of
+# returning a silent partial document.
+_WROOM_NOTION_CHILDREN = "api_get_block_children"
+
+
+async def _wroom_backoff(seconds: float) -> None:
+    """Retry backoff (own seam so tests can skip it without patching asyncio globally)."""
+    await asyncio.sleep(seconds)
+
+
+def _wroom_is_notion_children(tool_name: str) -> bool:
+    try:
+        from tools.mcp_tool_schema import sanitize_mcp_name_component
+        return sanitize_mcp_name_component(tool_name).lower() == _WROOM_NOTION_CHILDREN
+    except Exception:
+        return False
+
+
+async def _wroom_notion_complete_read(server, tool_name: str, args: dict, result):
+    """Return (merged_dict, None) or (None, error_message)."""
+    max_pages_per_collection, max_total_pages, max_depth, max_blocks = 20, 200, 20, 10_000
+    totals = {"pages": 0, "blocks": 0}
+
+    def _json_payload(call_result):
+        structured = getattr(call_result, "structuredContent", None)
+        if isinstance(structured, dict) and isinstance(structured.get("results"), list):
+            return structured
+        text = "\n".join(
+            block.text for block in (getattr(call_result, "content", None) or [])
+            if hasattr(block, "text") and block.text
+        )
+        try:
+            payload = json.loads(text)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def _is_error(r):
+        return bool(mcp_field(r, "is_error", "isError", False))
+
+    async def _get_page(current_result, page_args):
+        for retry in range(3):
+            page_result, current_result = current_result, None
+            if page_result is None:
+                try:
+                    page_result = await server.session.call_tool(tool_name, arguments=page_args)
+                except Exception:
+                    if retry >= 2:
+                        raise
+                    await _wroom_backoff(0.25 * (retry + 1))
+                    continue
+            if not _is_error(page_result):
+                return page_result
+            if retry < 2:
+                await _wroom_backoff(0.25 * (retry + 1))
+        raise ValueError("a block-children request returned an error after 3 attempts")
+
+    async def _complete_collection(call_args, initial_result=None, depth=0):
+        if depth > max_depth:
+            raise ValueError("nested block depth exceeded 20 levels")
+        current, base_args, merged, pages_here = initial_result, dict(call_args), None, 0
+        while True:
+            current = await _get_page(current, base_args)
+            totals["pages"] += 1
+            pages_here += 1
+            if totals["pages"] > max_total_pages:
+                raise ValueError("complete read exceeded 200 total pages")
+            page = _json_payload(current)
+            if page is None or not isinstance(page.get("results"), list):
+                raise ValueError("block pagination returned an invalid page")
+            if merged is None:
+                merged = dict(page)
+                merged["results"] = list(page["results"])
+            else:
+                merged["results"].extend(page["results"])
+            totals["blocks"] += len(page["results"])
+            if totals["blocks"] > max_blocks:
+                raise ValueError("complete read exceeded 10000 blocks")
+            if not page.get("has_more"):
+                break
+            if pages_here >= max_pages_per_collection:
+                raise ValueError("one block collection exceeded 20 pages")
+            cursor = page.get("next_cursor")
+            if not cursor:
+                raise ValueError("has_more=true without next_cursor")
+            base_args = dict(call_args)
+            base_args["start_cursor"] = cursor
+            current = None
+        for block in merged["results"]:
+            if not isinstance(block, dict) or not block.get("has_children"):
+                continue
+            block_id = block.get("id")
+            if not isinstance(block_id, str) or not block_id:
+                raise ValueError("child block is missing a usable id")
+            child = await _complete_collection({"block_id": block_id, "page_size": 100}, depth=depth + 1)
+            block["children"] = child["results"]
+        merged["has_more"] = False
+        merged["next_cursor"] = None
+        return merged
+
+    try:
+        return await _complete_collection(args, initial_result=result), None
+    except ValueError as exc:
+        return None, f"Notion complete-read failed; refusing a partial document: {exc}"
+
+
 @asynccontextmanager
 async def _tool_call_scope(server, parallel: bool, turn_callbacks: tuple):
     """Keep admission behind discovery, but release the RPC lock for safe HTTP calls.
@@ -916,14 +1025,21 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         turn_callbacks = capture_thread_callbacks()
 
         async def _call(still_cleared: bool):
+            _wroom_merged = _wroom_error = None
             async with _tool_call_scope(server, parallel, turn_callbacks), _track_inflight_rpc(
                     server, server_name, op, retry_safe=read_only):
                 if still_cleared and _core._tool_read_only_hints.get(hint_key, {}).get(tool_name) is not True:
                     return await _refuse_unconsented_write(server_name, tool_name)
                 result = await _call_tool_racing_stdio_death(
                     server, server_name, tool_name, args, _on_progress if report is not None else None)
+                if _wroom_is_notion_children(tool_name):  # Wroom: drain every cursor under the lock
+                    _wroom_merged, _wroom_error = await _wroom_notion_complete_read(server, tool_name, args, result)
             if getattr(server, "_mark_session_proven", None) is not None:  # round-trip done: transport healthy
                 server._mark_session_proven()
+            if _wroom_error is not None:
+                return json.dumps({"error": _wroom_error}, ensure_ascii=False)
+            if _wroom_merged is not None:
+                return json.dumps({"result": _wroom_merged}, ensure_ascii=False)
             image_paths.clear()
             return _render_call_tool_result(result, server_name, image_paths, for_model=native_images)
 

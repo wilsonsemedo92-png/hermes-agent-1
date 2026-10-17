@@ -332,6 +332,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 MessageEvent(text="", source=source, ledger_message_id=inbound_message_id),
                 session_key, response, adapter)
         if not text_already_delivered:
+            # Wroom: queued lane bypasses the shared trimmer.
+            from gateway.run import _gateway_trim_reply_preamble
+            response = _gateway_trim_reply_preamble(source.platform, response)
             text_content = _strip_response_attachments_for_direct_send(response, adapter)
             if text_content:
                 # Reconcile-by-edit first: a stream-sealed message already carries most of the answer;

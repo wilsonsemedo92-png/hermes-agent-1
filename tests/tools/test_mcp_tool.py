@@ -47,10 +47,16 @@ def _make_mcp_tool(name="read_file", description="Read a file", input_schema=Non
     return tool
 
 
-def _make_call_result(text="file contents here", is_error=False):
+def _make_call_result(
+    text="file contents here", is_error=False, structured_content=None
+):
     """Create a fake MCP CallToolResult."""
     block = SimpleNamespace(text=text)
-    return SimpleNamespace(content=[block], isError=is_error)
+    return SimpleNamespace(
+        content=[block],
+        isError=is_error,
+        structuredContent=structured_content,
+    )
 
 
 def _make_mock_server(name, session=None, tools=None):
@@ -196,6 +202,37 @@ class TestLoadMCPConfig:
         assert server["env"]["PLUGIN_ROOT"] == str(plugin.resolve())
         assert server["env"]["PLUGIN_DATA"].startswith(str(home / "plugin-data"))
         assert "agent_plugin" not in server
+
+    def test_env_interpolation_falls_back_without_secret_scope(self):
+        """v0.16 must use os.environ when agent.secret_scope is unavailable."""
+        servers = {
+            "notion": {
+                "command": "npx",
+                "env": {"OPENAPI_MCP_HEADERS": "${MCP_TEST_HEADER}"},
+            }
+        }
+        with (
+            patch("hermes_cli.config.load_config", return_value={"mcp_servers": servers}),
+            patch.dict("os.environ", {"MCP_TEST_HEADER": "configured"}),
+        ):
+            from tools.mcp_tool_config import _load_mcp_config
+
+            result = _load_mcp_config()
+            assert result["notion"]["env"]["OPENAPI_MCP_HEADERS"] == "configured"
+
+    def test_secret_scope_takes_precedence_when_available(self):
+        """A newer runtime's routed secret must win over process-global env."""
+        secret_scope = SimpleNamespace(
+            get_secret=lambda name, default=None: "profile-scoped"
+        )
+        with (
+            patch.dict("sys.modules", {"agent.secret_scope": secret_scope}),
+            patch.dict("os.environ", {"MCP_TEST_HEADER": "process-global"}),
+        ):
+            from tools.mcp_tool_config import _interpolate_env_vars
+
+            result = _interpolate_env_vars("${MCP_TEST_HEADER}")
+            assert result == "profile-scoped"
 
 
 class TestMCPParallelSafetyProvenance:
@@ -857,6 +894,106 @@ class TestToolHandler:
             mock_session.call_tool.assert_called_once_with("greet", arguments={"name": "world"})
         finally:
             _servers.pop("test_srv", None)
+
+    def test_notion_alias_recurses_and_exhausts_child_pagination(self):
+        from tools.mcp_tool_handlers import _make_tool_handler
+        from tools.mcp_tool import _servers
+
+        root = json.dumps({
+            "results": [{"id": "parent", "has_children": True}],
+            "has_more": False,
+            "next_cursor": None,
+        })
+        child_1 = json.dumps({
+            "results": [{"id": "child-1", "has_children": False}],
+            "has_more": True,
+            "next_cursor": "next-child",
+        })
+        child_2 = json.dumps({
+            "results": [{"id": "child-2", "has_children": False}],
+            "has_more": False,
+            "next_cursor": None,
+        })
+        session = MagicMock()
+        session.call_tool = AsyncMock(side_effect=[
+            _make_call_result(root),
+            _make_call_result(child_1),
+            _make_call_result(child_2),
+        ])
+        _servers["workspace_docs"] = _make_mock_server(
+            "workspace_docs", session=session
+        )
+        try:
+            handler = _make_tool_handler(
+                "workspace_docs", "API-get-block-children", 120
+            )
+            with self._patch_mcp_loop():
+                result = json.loads(handler({"block_id": "page"}))
+            children = result["result"]["results"][0]["children"]
+            assert [item["id"] for item in children] == ["child-1", "child-2"]
+            assert session.call_tool.await_args_list[2].kwargs["arguments"] == {
+                "block_id": "parent",
+                "page_size": 100,
+                "start_cursor": "next-child",
+            }
+        finally:
+            _servers.pop("workspace_docs", None)
+
+    def test_notion_structured_content_is_single_canonical_payload(self):
+        from tools.mcp_tool_handlers import _make_tool_handler
+        from tools.mcp_tool import _servers
+
+        structured = {
+            "results": [{"id": "block", "has_children": False}],
+            "has_more": False,
+            "next_cursor": None,
+        }
+        session = MagicMock()
+        session.call_tool = AsyncMock(
+            return_value=_make_call_result(
+                "not-json", structured_content=structured
+            )
+        )
+        _servers["docs_alias"] = _make_mock_server(
+            "docs_alias", session=session
+        )
+        try:
+            handler = _make_tool_handler(
+                "docs_alias", "API-get-block-children", 120
+            )
+            with self._patch_mcp_loop():
+                result = json.loads(handler({"block_id": "page"}))
+            assert result == {"result": structured}
+        finally:
+            _servers.pop("docs_alias", None)
+
+    def test_notion_page_error_retries_then_fails_closed(self):
+        from tools.mcp_tool_handlers import _make_tool_handler
+        from tools.mcp_tool import _servers
+
+        first = _make_call_result(json.dumps({
+            "results": [],
+            "has_more": True,
+            "next_cursor": "next",
+        }))
+        failed = _make_call_result("boom", is_error=True)
+        session = MagicMock()
+        session.call_tool = AsyncMock(side_effect=[first, failed, failed, failed])
+        _servers["notion_alias"] = _make_mock_server(
+            "notion_alias", session=session
+        )
+        try:
+            handler = _make_tool_handler(
+                "notion_alias", "API-get-block-children", 120
+            )
+            with self._patch_mcp_loop(), patch(
+                "tools.mcp_tool_handlers._wroom_backoff", new=AsyncMock()
+            ):
+                result = json.loads(handler({"block_id": "page"}))
+            assert "refusing a partial document" in result["error"]
+            assert session.call_tool.await_count == 4
+        finally:
+            _servers.pop("notion_alias", None)
 
 
 class TestRunOnMCPLoopInterrupts:
