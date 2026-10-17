@@ -3260,6 +3260,9 @@ _SESSION_DB_UNPINNED = object()
 _AUTO_RESET_CONTEXT_NOTES = {
     "suspended": "[System note: The user's previous session was stopped and suspended. This is a fresh conversation with no prior context.]",
 }
+# Wroom: idle/daily notes for the Wroom timed session_reset (gateway/wroom_session_reset.py).
+from gateway.wroom_session_reset import AUTO_RESET_CONTEXT_NOTES as _WROOM_RESET_NOTES  # noqa: E402
+_AUTO_RESET_CONTEXT_NOTES.update(_WROOM_RESET_NOTES)
 
 
 def _write_runtime_status_quiet(**fields: Any) -> None:

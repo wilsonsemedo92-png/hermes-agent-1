@@ -45,6 +45,9 @@ class GatewayRuntimeInitMixin:
         # Loop-side boundary: sync helpers use ``session_store`` directly; async handlers await this facade.
         self._async_session_store = AsyncSessionStore(self.session_store)
         self.delivery_router = DeliveryRouter(self.config)
+        # Wroom: read-only log of the timed session_reset policy (gateway/wroom_session_reset.py).
+        from gateway.wroom_session_reset import log_startup_summary
+        log_startup_summary(self.session_store)
 
     def _init_lifecycle_state(self) -> None:
         """Initialise run/exit/restart flags, per-session state, and completion-delivery bookkeeping."""

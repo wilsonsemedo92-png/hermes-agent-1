@@ -1408,6 +1408,11 @@ class GatewayInboundMixin(
                 logger.info("Refusing new turn for session %s — external drain active.", _quick_key)
                 return t("gateway.busy.draining_maintenance")
 
+        # Wroom: timed session_reset (idle/daily) via the native /new funnel — v0.22 retired core timers.
+        if not is_internal:
+            from gateway.wroom_session_reset import maybe_timed_reset
+            await maybe_timed_reset(self, source, _quick_key)
+
         # Claim this session before any await: many awaits sit between here and _run_agent
         # registering the real AIAgent; without this sentinel a second message during any of them
         # passes the "already running" guard and spins up a duplicate agent for the same session.
