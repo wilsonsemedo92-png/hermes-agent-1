@@ -1673,6 +1673,15 @@ def _cron_tick_profile_homes(config: object) -> list[tuple[str, Path]]:
 
     homes = _multiplex_profile_homes(config)
     active = get_active_profile_name() or "default"  # launch profile, pre-identity (ticker boot)
+    # --- Wroom --- one gateway per profile: a standalone named gateway ticks ONLY its own store,
+    # like v0.20.6. Without this it also ticks ``default`` whenever the host gateway is briefly
+    # down (daily quiet restart), and could deliver root jobs through this profile's adapters.
+    try:
+        from hermes_cli.profiles import profile_is_standalone
+        if active != "default" and profile_is_standalone(get_profile_dir(active)):
+            return [(active, get_profile_dir(active))]
+    except Exception:
+        logger.debug("standalone cron scoping failed; using the upstream tick set", exc_info=True)
     if any(name == active for name, _home in homes):
         return homes
     try:

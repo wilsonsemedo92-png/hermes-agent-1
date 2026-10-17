@@ -102,3 +102,17 @@ def test_reply_header_trim():
 def test_complexity_router_imports():
     import agent.complexity_router as cr
     assert callable(cr.route)
+
+
+# ── standalone named gateway ticks only its own cron store ──────────────────
+def test_standalone_profile_ticks_only_itself(tmp_path, monkeypatch):
+    import gateway.run as gr
+    import hermes_cli.profiles as hp
+    home = tmp_path / "profiles" / "vision"; home.mkdir(parents=True)
+    monkeypatch.setattr(gr, "_multiplex_profile_homes", lambda c: [("default", tmp_path), ("ops", tmp_path / "ops")])
+    monkeypatch.setattr(hp, "get_active_profile_name", lambda: "vision")
+    monkeypatch.setattr(hp, "get_profile_dir", lambda n: home)
+    monkeypatch.setattr(hp, "profile_is_standalone", lambda h: True)
+    assert gr._cron_tick_profile_homes(None) == [("vision", home)]
+    monkeypatch.setattr(hp, "profile_is_standalone", lambda h: False)
+    assert [n for n, _ in gr._cron_tick_profile_homes(None)] == ["default", "ops", "vision"]
