@@ -127,7 +127,7 @@ def load_policy(config_path: Optional[Path] = None) -> WroomResetPolicy:
     hit = _cache.get(key)
     if hit and hit[0] == mtime:
         return hit[1]
-    import yaml
+    import hermes_yaml as yaml  # Wroom v0.23: PyYAML dropped upstream (ruamel shim)
     try:
         cfg = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
     except Exception as exc:

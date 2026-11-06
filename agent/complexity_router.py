@@ -117,7 +117,7 @@ def classify(msg: str):
 def _load_providers():
     """Load (user_providers, custom_providers) from the active config."""
     try:
-        import yaml
+        import hermes_yaml as yaml  # Wroom v0.23: PyYAML dropped upstream (ruamel shim)
         from hermes_cli.config import get_config_path
         try:  # v0.22 moved it out of hermes_cli.config
             from hermes_cli.config import get_compatible_custom_providers
