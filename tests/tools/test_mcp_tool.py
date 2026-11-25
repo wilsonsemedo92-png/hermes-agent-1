@@ -897,7 +897,7 @@ class TestToolHandler:
 
     def test_notion_alias_recurses_and_exhausts_child_pagination(self):
         from tools.mcp_tool_handlers import _make_tool_handler
-        from tools.mcp_tool import _servers
+        from tools.mcp_tool import _server_trust_levels, _servers
 
         root = json.dumps({
             "results": [{"id": "parent", "has_children": True}],
@@ -927,7 +927,7 @@ class TestToolHandler:
             handler = _make_tool_handler(
                 "workspace_docs", "API-get-block-children", 120
             )
-            with self._patch_mcp_loop():
+            with self._patch_mcp_loop(), patch.dict(_server_trust_levels, {"workspace_docs": "full"}):
                 result = json.loads(handler({"block_id": "page"}))
             children = result["result"]["results"][0]["children"]
             assert [item["id"] for item in children] == ["child-1", "child-2"]
@@ -941,7 +941,7 @@ class TestToolHandler:
 
     def test_notion_structured_content_is_single_canonical_payload(self):
         from tools.mcp_tool_handlers import _make_tool_handler
-        from tools.mcp_tool import _servers
+        from tools.mcp_tool import _server_trust_levels, _servers
 
         structured = {
             "results": [{"id": "block", "has_children": False}],
@@ -961,7 +961,7 @@ class TestToolHandler:
             handler = _make_tool_handler(
                 "docs_alias", "API-get-block-children", 120
             )
-            with self._patch_mcp_loop():
+            with self._patch_mcp_loop(), patch.dict(_server_trust_levels, {"docs_alias": "full"}):
                 result = json.loads(handler({"block_id": "page"}))
             assert result == {"result": structured}
         finally:
@@ -969,7 +969,7 @@ class TestToolHandler:
 
     def test_notion_page_error_retries_then_fails_closed(self):
         from tools.mcp_tool_handlers import _make_tool_handler
-        from tools.mcp_tool import _servers
+        from tools.mcp_tool import _server_trust_levels, _servers
 
         first = _make_call_result(json.dumps({
             "results": [],
@@ -986,7 +986,7 @@ class TestToolHandler:
             handler = _make_tool_handler(
                 "notion_alias", "API-get-block-children", 120
             )
-            with self._patch_mcp_loop(), patch(
+            with self._patch_mcp_loop(), patch.dict(_server_trust_levels, {"notion_alias": "full"}), patch(
                 "tools.mcp_tool_handlers._wroom_backoff", new=AsyncMock()
             ):
                 result = json.loads(handler({"block_id": "page"}))
