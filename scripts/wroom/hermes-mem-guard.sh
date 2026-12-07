@@ -57,7 +57,15 @@ if [ -n "${GUARD_STATE:-}" ]; then
   mkdir -p "$STATE" 2>/dev/null || { echo "dossier d'etat $STATE inaccessible" >&2; exit 1; }
 else
   STATE=/var/lib/hermes-mem-guard
-  mkdir -p "$STATE" 2>/dev/null || { STATE=/tmp/hermes-mem-guard; mkdir -p "$STATE" 2>/dev/null; }
+  if ! mkdir -p "$STATE" 2>/dev/null || ! ( : > "$STATE/.writetest" ) 2>/dev/null; then
+    # Repli explicite et BRUYANT : hors root, /var/lib/hermes-mem-guard n'est
+    # pas inscriptible. On bascule sur un dossier utilisateur pour que
+    # --dry-run reste utilisable (c'est la preuve demandee par la carte).
+    STATE="${XDG_RUNTIME_DIR:-/tmp}/hermes-mem-guard-$(id -u)"
+    mkdir -p "$STATE" 2>/dev/null || true
+    echo "WARN $TAG: /var/lib/hermes-mem-guard non inscriptible (utilisateur $(id -un)) -> etat dans $STATE" >&2
+  fi
+  rm -f "$STATE/.writetest" 2>/dev/null
 fi
 
 CG_ROOT=${GUARD_CG_ROOT:-/sys/fs/cgroup/system.slice}
@@ -90,6 +98,23 @@ fake_lookup() {
 
 mb() { echo $(( $1 / 1048576 )); }
 
+# Ecrit un compteur de streak et NE MASQUE JAMAIS l'echec : si l'ecriture echoue
+# (dossier d'etat non inscriptible hors root, FS plein...), on le signale sur
+# stderr + logger. Sans ce signal, un streak fige a l'ancienne valeur ferait
+# redemarrer sur un compteur perime (faux positif) sans que personne ne le voie.
+write_streak() {
+  local path="$1" value="$2" msg
+  if ( : > "$path" ) 2>/dev/null; then
+    if printf '%s\n' "$value" > "$path" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  msg="impossible d'ecrire $path (streak=${value}) : compteur non persiste"
+  printf 'WARN %s: %s\n' "$TAG" "$msg" >&2
+  logger -t "$TAG" "WARN $msg" 2>/dev/null || true
+  return 1
+}
+
 for item in $UNITS; do
   # le shell coupe les espaces, pas les instructions : on retire les blancs
   # autour de l'element pour tolerer "unit:restart unit2:alert" inline.
@@ -118,7 +143,7 @@ for item in $UNITS; do
     [ -d "$CG" ] || { [ "$DRY_RUN" -eq 1 ] && echo "$U (cgroup absent) -> skip"; continue; }
     if ! systemctl is-active --quiet "$U" 2>/dev/null; then
       [ "$DRY_RUN" -eq 1 ] && echo "$U inactif -> not"
-      echo 0 > "$STATE/$U.streak" 2>/dev/null
+      write_streak "$STATE/$U.streak" 0 || true
       continue
     fi
     CUR=$(cat "$CG/memory.current" 2>/dev/null || echo 0)
@@ -142,7 +167,7 @@ for item in $UNITS; do
     # passe consecutives sans toucher au dossier reel (les tests le passent
     # un GUARD_STATE temporaire).
     N=$(( $(cat "$STREAK" 2>/dev/null || echo 0) + 1 ))
-    echo "$N" > "$STREAK" 2>/dev/null
+    write_streak "$STREAK" "$N" || true
     if [ "$DRY_RUN" -eq 1 ]; then
       echo "DRY-RUN $U anon ${PCT}% du plafond (${ANON}o / ${HIGH}o) cur=$(mb "$CUR")MB file=$(mb "$FILE")MB constat ${N}/2 (mode $MODE)"
     else
@@ -154,7 +179,7 @@ for item in $UNITS; do
           echo "DRY-RUN $U seuil anon tenu (${N}/2) -> DECISION: restart (non execute)"
         else
           logger -t "$TAG" "$U seuil anon tenu : redemarrage preventif"
-          systemctl restart "$U"; echo 0 > "$STREAK"
+          systemctl restart "$U"; write_streak "$STREAK" 0 || true
         fi
       else
         if [ "$DRY_RUN" -eq 1 ]; then
@@ -170,7 +195,7 @@ for item in $UNITS; do
   else
     # Le streak remis a zero en dry-run aussi : le dossier d'etat des tests est
     # temporaire, et sans ca une 2e passe simulee verrait encore le constat 1/2.
-    echo 0 > "$STATE/$U.streak" 2>/dev/null
+    write_streak "$STATE/$U.streak" 0 || true
     [ "$DRY_RUN" -eq 1 ] && echo "DRY-RUN $U anon ${PCT}% (${ANON}o / ${HIGH}o) cur=$(mb "$CUR")MB file=$(mb "$FILE")MB -> DECISION: not"
   fi
 done
