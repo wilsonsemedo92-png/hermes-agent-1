@@ -1484,3 +1484,92 @@ class TestSessionDiff:
         assert result["success"] is True
         assert "feature.py" in result["diff"]
         assert "+x = 1" in result["diff"]
+
+
+# =========================================================================
+# Vanished workdir (rc=128 storm guard)
+# =========================================================================
+
+class TestVanishedWorkdir:
+    """A checkpoint project whose workdir no longer exists must stop, not retry.
+
+    Regression: a moved/deleted workdir made every checkpoint attempt run a
+    ``git add`` that failed with rc=128 and logged an ERROR, per turn, forever.
+    """
+
+    def test_missing_workdir_returns_cleanly_and_marks_stale(
+        self, mgr, work_dir, checkpoint_base, caplog,
+    ):
+        import logging as _logging
+
+        mgr.ensure_checkpoint(str(work_dir), "seed")
+        store = _store_path(checkpoint_base)
+        dir_hash = _project_hash(str(work_dir))
+        # Remove the workdir for real.  (pytest converts Path.chmod/exists races
+        # itself; the project entry keys off the original path string.)
+        shutil.rmtree(work_dir)
+        assert not work_dir.exists()
+
+
+        mgr.new_turn()
+        with caplog.at_level(_logging.ERROR, logger="tools.checkpoint_manager"):
+            assert mgr.ensure_checkpoint(str(work_dir), "after-move") is False
+
+        # No ERROR line for the git call — the storm is what we are killing.
+        assert not [r for r in caplog.records if "rc=128" in r.getMessage()]
+
+        # Project entry kept (data never deleted) and flagged stale.
+        meta = json.loads(_project_meta_path(store, dir_hash).read_text())
+        assert meta["workdir"] == str(work_dir)
+        assert "stale_since" in meta
+        # gone-directory or dangling-.git link: either way a permanent skip.
+        assert "not a git repository" in meta["stale_reason"] or "not found" in meta["stale_reason"]
+
+        # Second turn: no retry at all (stale dir short-circuits before _take).
+        mgr.new_turn()
+        assert mgr.ensure_checkpoint(str(work_dir), "again") is False
+        assert str(work_dir) in mgr._stale_dirs
+
+    def test_dangling_git_worktree_link_marked_stale(self, mgr, checkpoint_base, tmp_path, caplog):
+        import logging as _logging
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "README.md").write_text("# r\n")
+        subprocess.run(["git", "-C", str(repo), "-c", "user.email=a@b", "-c", "user.name=a",
+                        "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.email=a@b", "-c", "user.name=a",
+                        "commit", "-qm", "seed"], check=True)
+        wt = tmp_path / "wt-gone"
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "add", "-q", "--detach", str(wt)],
+            check=True, capture_output=True,
+        )
+        mgr.ensure_checkpoint(str(wt), "seed")
+        # The repo's .git goes away while the worktree's gitdir link still points
+        # into it — exactly the production shape (fatal: not a git repository:
+        # <repo>/.git/worktrees/<name>).
+        shutil.rmtree(repo / ".git")
+
+        mgr.new_turn()
+        with caplog.at_level(_logging.ERROR, logger="tools.checkpoint_manager"):
+            assert mgr.ensure_checkpoint(str(wt), "after-link-break") is False
+        assert not [r for r in caplog.records if "rc=128" in r.getMessage()]
+        meta = json.loads(
+            _project_meta_path(_store_path(checkpoint_base), _project_hash(str(wt))).read_text()
+        )
+        assert "stale_since" in meta
+
+    def test_valid_workdir_still_checkpoints(self, mgr, work_dir, checkpoint_base):
+        """Non-regression: a real git repo keeps snapshotting exactly as before."""
+        subprocess.run(["git", "init", "-q", str(work_dir)], check=True)
+        assert mgr.ensure_checkpoint(str(work_dir), "first") is True
+        (work_dir / "main.py").write_text("print('changed')\n")
+        mgr.new_turn()
+        assert mgr.ensure_checkpoint(str(work_dir), "second") is True
+        assert str(work_dir) not in mgr._stale_dirs
+        meta = json.loads(
+            _project_meta_path(_store_path(checkpoint_base), _project_hash(str(work_dir))).read_text()
+        )
+        assert "stale_since" not in meta
