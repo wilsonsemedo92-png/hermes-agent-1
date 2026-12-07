@@ -433,6 +433,64 @@ def _git_env(
     return env
 
 
+# Workdirs git already reported as "not a git repository" this process.  One
+# info line per workdir keeps the log readable when a stale checkpoint project
+# is retried on every turn of a long session.
+_MISSING_REPO_WARNED: set[str] = set()
+
+
+def _is_missing_git_repo(stderr: str) -> bool:
+    """True when git refused to run because the workdir is no longer a repo.
+
+    Covers both shapes git emits for a vanished/relinked workdir:
+    ``fatal: not a git repository: /path`` (worktree link points nowhere) and
+    ``fatal: not a git repository (or any of the parent directories)``.
+    """
+    return stderr.startswith("fatal: not a git repository")
+
+
+def _is_workdir_repo_broken(stderr: str) -> bool:
+    """Whether ``fatal: not a git repository`` means the repo itself is gone.
+
+    That exact message only appears when git finds no ``.git`` at or above the
+    workdir.  Environmental refusals (dubious ownership, ``safe.directory``)
+    use different wording and must keep the normal logged-error path.
+    """
+    if not _is_missing_git_repo(stderr):
+        return False
+    return "not a git repository" in stderr
+
+
+def _mark_project_stale(store: Path, working_dir: str, err: str) -> Path:
+    """Record that ``working_dir`` is no longer snapshot-able; keep all data.
+
+    The project entry stays in ``projects/<hash>.json`` and its refs/objects are
+    untouched.  ``stale_since`` is added (plus ``stale_reason``) so the state is
+    visible in the store listing and nothing is retried blindly.
+    """
+    dir_hash = _project_hash(working_dir)
+    meta_path = _project_meta_path(store, dir_hash)
+    now = time.time()
+    meta: dict = {"workdir": str(_normalize_path(working_dir)),
+                  "created_at": now, "last_touch": now}
+    if meta_path.exists():
+        try:
+            existing = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+            if isinstance(existing, dict):
+                meta = existing
+        except (OSError, ValueError):
+            pass
+    meta.setdefault("stale_since", now)
+    meta["stale_reason"] = err[:500]
+    meta["workdir"] = str(_normalize_path(working_dir))
+    try:
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    return meta_path
+
+
 def _run_git(
     args: list[str],
     store: Path,
@@ -488,6 +546,19 @@ def _run_git(
         stdout = os.fsdecode(result.stdout) if "-z" in args else result.stdout.strip()
         stderr = result.stderr.decode("utf-8", errors="replace").strip() if "-z" in args else result.stderr.strip()
         if not ok and result.returncode not in allowed_returncodes:
+            if _is_missing_git_repo(stderr):
+                # The workdir vanished (moved/deleted) or its ``.git`` is gone
+                # (a dangling worktree link).  Git reports this as rc=128 with a
+                # fixed message and retrying changes nothing: log once at info
+                # level and let the caller mark the project stale instead of
+                # writing an ERROR to errors.log on every checkpoint attempt.
+                if str(normalized_working_dir) not in _MISSING_REPO_WARNED:
+                    _MISSING_REPO_WARNED.add(str(normalized_working_dir))
+                    logger.info(
+                        "Checkpoint skipped: %s is no longer a git repository (%s)",
+                        normalized_working_dir, stderr,
+                    )
+                return False, "", stderr
             logger.error(
                 "Git command failed: %s (rc=%d) stderr=%s",
                 " ".join(cmd), result.returncode, stderr,
@@ -915,6 +986,8 @@ class CheckpointManager:
         self.max_total_size_mb = max(0, int(max_total_size_mb))
         self.max_file_size_mb = max(0, int(max_file_size_mb))
         self._checkpointed_dirs: set[str] = set()
+        # Workdirs proven no longer git repos; never retried in this process.
+        self._stale_dirs: set[str] = set()
 
     # ------------------------------------------------------------------
     # Turn lifecycle
@@ -1048,6 +1121,11 @@ class CheckpointManager:
             return False
 
         abs_dir = str(_normalize_path(working_dir))
+
+        # Skip a workdir git already proved vanished: retrying costs a failing
+        # ``git add`` on every turn and writes nothing anyway.
+        if abs_dir in self._stale_dirs:
+            return False
 
         # Skip root, home, and other overly broad directories
         if _too_broad(abs_dir):
@@ -1557,6 +1635,13 @@ class CheckpointManager:
 
         _touch_project(store, working_dir)
 
+        # A vanished workdir (moved, deleted, or a dangling ``.git/worktrees``
+        # link) makes every git call fail with rc=128 and writes no checkpoint.
+        # Detect it once, record it as stale (data kept), and stop retrying.
+        if self._is_workdir_gone(store, working_dir):
+            self._stale_dirs.add(str(_normalize_path(working_dir)))
+            return False
+
         # Quick size guard — don't try to snapshot enormous directories
         if _dir_file_count(working_dir) > _MAX_FILES:
             logger.debug("Checkpoint skipped: >%d files in %s", _MAX_FILES, working_dir)
@@ -1694,6 +1779,68 @@ class CheckpointManager:
             self._prune(store, working_dir, ref)
 
         return True
+
+    def _is_workdir_gone(self, store: Path, working_dir: str) -> bool:
+        """True (and marks the project stale) when ``working_dir`` cannot be snapshotted.
+
+        Two failure shapes produce the rc=128 storm this guards against:
+        the directory is gone, or it exists but ``git rev-parse --git-dir``
+        fails — e.g. a repo whose ``.git`` points at a worktree that was
+        deleted.  Both are permanent for this workdir, so the project entry
+        gets ``stale_since``/``stale_reason`` and nothing is deleted.
+        """
+        # ``Path.resolve()`` is non-strict, so a vanished workdir keeps its old
+        # path string and is_dir() alone can miss it (a symlinked tmp path may
+        # still stat).  Check both before trusting anything else.
+        given = Path(working_dir).expanduser()
+        abs_dir = _normalize_path(working_dir)
+        raw = Path(working_dir)
+        if not ((given.exists() and given.is_dir()) or (raw.exists() and raw.is_dir())):
+            # Nothing is retryable without a workdir: git would fail with
+            # "not a git repository (or any of the parent directories)"
+            # and write no checkpoint.
+            _mark_project_stale(store, working_dir, f"working directory not found: {working_dir}")
+            logger.info("Checkpoint skipped: working directory not found (%s)", working_dir)
+            return True
+        # Wording for the three git outcomes below.  We probe with plain git (no GIT_DIR override): ``_run_git`` always points
+        # git at the store, so it would never see the workdir's own broken
+        # ``.git``.  Here we want the workdir's view — exactly what a user's
+        # ``git status`` reports as rc=128.
+        from tools.environments.local import build_subprocess_env
+        env = selected_git_env(build_subprocess_env(scrub_secrets=False, inherit_profile_home=False))
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE"):
+            env.pop(key, None)
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["GIT_CONFIG_SYSTEM"] = os.devnull
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        git = shutil.which("git", path=env.get("PATH", ""))
+        if git is None:
+            return False
+        try:
+            result = subprocess.run(
+                [git, "rev-parse", "--git-dir"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=_GIT_TIMEOUT, env=env, cwd=str(abs_dir),
+                stdin=subprocess.DEVNULL, creationflags=windows_hide_flags(), check=False,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return False
+        err = (result.stderr or "").strip()
+        if result.returncode == 0:
+            return False
+        if not _is_workdir_repo_broken(err):
+            return False
+        # ``fatal: not a git repository`` alone does not prove the workdir is
+        # unusable: a plain directory (no repo, no ``.git``) is snapshotted by
+        # design — git runs against the shared store with GIT_WORK_TREE, so it
+        # never needs a repo of its own.  The storm comes from a *dangling*
+        # ``.git`` (a worktree whose link points nowhere): git keeps reporting
+        # the failure on every call and no checkpoint can ever be written.
+        dotgit = abs_dir / ".git"
+        if dotgit.exists() or dotgit.is_symlink():
+            _mark_project_stale(store, working_dir, err)
+            return True
+        return False
 
     def _exceeds_size_cap(self, path: Path) -> bool:
         """Whether *path* is larger than ``max_file_size_mb``.
