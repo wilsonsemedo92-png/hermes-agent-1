@@ -206,6 +206,15 @@ class _ResetCommandEvent:
     def get_command(self) -> str:
         return "new"
 
+    def accept_interrupt(self) -> None:
+        """No-op: the native ``/new`` handler calls this on the event it receives.
+
+        ``MessageEvent.accept_interrupt`` only marks a flag the *adapter* reads to allow cancelling
+        the session's turn. This stand-in is built internally, has no adapter in front of it, and
+        nothing reads the flag — so the bare attribute existing is what matters. Leaving it out made
+        every rotation raise ``AttributeError`` and keep the session instead of resetting it.
+        """
+
 
 # ---------------------------------------------------------------- rotation guard request
 # ``~/.hermes/scripts/rotation-session-wilhelm.py`` measures the founder's Telegram session and,
