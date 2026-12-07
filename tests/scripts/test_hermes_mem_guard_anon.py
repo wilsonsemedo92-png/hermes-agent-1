@@ -121,3 +121,45 @@ def test_unknown_argument_is_refused(tmp_path):
     r = _run(["--nope"], state=tmp_path, high=f"{UNIT}={HIGH_DASHBOARD}",
              anon=f"{UNIT}=1")
     assert r.returncode == 2
+
+
+def test_unwritable_state_dir_signals_instead_of_crashing(tmp_path):
+    """Dossier d'etat non inscriptible : pas de crash, signal clair, decision rendue.
+
+    Contrat : quand l'ecriture du streak echoue, l'echec n'est PLUS masque
+    (``2>/dev/null``) — il sort en ``WARN`` sur stderr et le garde rend quand
+    meme sa decision. Sinon un streak fige a l'ancienne valeur fait redemarrer
+    sur un constat perime, et ``--dry-run`` renvoie un mur de ``Permission denied``
+    au lieu de la preuve demandee.
+
+    Reproduire l'echec : la ligne ``if ( : > "$path" ) 2>/dev/null`` de
+    ``write_streak`` est remplacee dans une copie du script par un test
+    inconditionnellement faux. Aucune unite systemd n'est touchee ; le seul
+    comportement retire est la reussite possible de l'ecriture.
+    """
+    script = tmp_path / "guard-broken-fs.sh"
+    body = SCRIPT.read_text()
+    marker = '  if ( : > "$path" ) 2>/dev/null; then'
+    assert marker in body, "marqueur write_streak introuvable dans le garde"
+    script.write_text(body.replace(marker, '  if false; then'))
+    os.chmod(script, 0o755)
+    check = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
+    assert check.returncode == 0, check.stderr
+
+    state = tmp_path / "state"
+    state.mkdir()
+    env = dict(os.environ)
+    env.update({
+        "GUARD_STATE": str(state),
+        "GUARD_HIGH_FAKE": f"{UNIT}={HIGH_DASHBOARD}",
+        "GUARD_ANON_FAKE": f"{UNIT}=1800000000",   # 95 % : seuil depasse
+        "GUARD_UNITS": UNIT,
+    })
+    r = subprocess.run(
+        ["bash", str(script), "--dry-run"], capture_output=True, text=True,
+        timeout=30, env=env, check=False,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "constat 1/2" in r.stdout, r.stdout
+    assert "WARN" in r.stderr and "impossible d'ecrire" in r.stderr, r.stderr
+    assert "Permission denied" not in r.stdout, r.stdout
