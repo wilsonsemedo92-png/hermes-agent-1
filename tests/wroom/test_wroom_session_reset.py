@@ -245,3 +245,18 @@ def test_startup_summary_is_read_only():
     assert wsr.log_startup_summary(store, policy_loader=pol, now=NOW) == (1, 2)
     assert entries["a"].session_id == "old"
     assert wsr.log_startup_summary(object(), policy_loader=pol, now=NOW) is None
+
+
+# ---------------------------------------------------------------- native /new stand-in contract
+
+def test_reset_stand_in_accepts_interrupt_and_stays_usable():
+    """The native /new handler starts with ``event.accept_interrupt()`` (slash_commands_session).
+
+    _ResetCommandEvent lacked it, so every timed reset raised AttributeError and the session was
+    kept instead of rotated. The stand-in must answer that call and stay a working /new event.
+    """
+    ev = wsr._ResetCommandEvent(SRC)
+    assert ev.accept_interrupt() is None
+    assert ev.get_command() == "new"
+    assert ev.get_command_args() == ""
+    assert ev.source is SRC

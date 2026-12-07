@@ -1408,10 +1408,14 @@ class GatewayInboundMixin(
                 logger.info("Refusing new turn for session %s — external drain active.", _quick_key)
                 return t("gateway.busy.draining_maintenance")
 
-        # Wroom: timed session_reset (idle/daily) via the native /new funnel — v0.22 retired core timers.
+        # Wroom: session rotation through the native /new funnel, decided in this process.
+        # One consumer, two triggers: a request file left by the out-of-process cost guard
+        # (rotation-session-wilhelm.py) and, when nothing is pending, the idle/daily boundaries.
+        # The guard never writes gateway_routing: this process owns that index in memory.
         if not is_internal:
-            from gateway.wroom_session_reset import maybe_timed_reset
-            await maybe_timed_reset(self, source, _quick_key)
+            from gateway.wroom_session_reset import consume_rotation_request, read_rotation_request
+            if await consume_rotation_request(self) is None and read_rotation_request() is None:
+                await consume_rotation_request(self, threshold_check=True)
 
         # Claim this session before any await: many awaits sit between here and _run_agent
         # registering the real AIAgent; without this sentinel a second message during any of them
