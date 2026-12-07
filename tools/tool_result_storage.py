@@ -478,6 +478,11 @@ def archive_compaction_drops(
 
 
 ARCHIVE_LIST_HEADING = "Archived tool output (exact originals; read_file a path to recover one):"
+# The list is re-read by the next compaction, so an uncapped one grows monotonically: one measured
+# session listed 1 348 paths (~121 k chars) and paid for them on every request. Archive names sort
+# chronologically, so the newest window is kept and the remainder is counted, not spelled out.
+ARCHIVE_LIST_MAX_ENTRIES = 40
+ARCHIVE_LIST_CAP_HINT = "session_search pour les retrouver"
 
 
 def _row_text(row: Any) -> str:
@@ -492,17 +497,23 @@ def pruned_archive_refs(rows: Any) -> set[str]:
 
 def archive_list_for_summary(named: set[str], kept: list[dict[str, Any]]) -> str:
     """The *named* archives no row of *kept* (the committed transcript, summary included) points at, as a
-    deterministic list to append to the committed summary; ``""`` when none. The generated summary may drop
+    deterministic list to append to the committed summary; empty when none. The generated summary may drop
     a pointer: this list keeps the model's recovery path, and the reference the retention sweep reads,
-    whatever the summarizer wrote."""
+    whatever the summarizer wrote. At most ``ARCHIVE_LIST_MAX_ENTRIES`` paths are spelled out — the newest,
+    since archive names sort chronologically — and the rest are counted, so the list cannot feed the next
+    compaction a bigger one."""
     from hermes_constants import get_hermes_home
 
-    missing = named - pruned_archive_refs(kept)
+    missing = sorted(named - pruned_archive_refs(kept))
     if not missing:
         return ""
     home = get_hermes_home()
-    return "\n\n" + ARCHIVE_LIST_HEADING + "".join(
-        f"\n- {_archive_stub_path(str(home / ref))}" for ref in sorted(missing))
+    shown = missing[-ARCHIVE_LIST_MAX_ENTRIES:]
+    lines = [f"\n- {_archive_stub_path(str(home / ref))}" for ref in shown]
+    hidden = len(missing) - len(shown)
+    if hidden:
+        lines.append(f"\n- + {hidden} autres archives ({ARCHIVE_LIST_CAP_HINT})")
+    return "\n\n" + ARCHIVE_LIST_HEADING + "".join(lines)
 
 
 def discard_archives(paths: list[str]) -> None:

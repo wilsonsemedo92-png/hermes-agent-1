@@ -19,6 +19,7 @@ so the daily boundary is 04:00 Paris even though the host clock is UTC.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 from dataclasses import dataclass, field
@@ -47,7 +48,7 @@ class WroomResetPolicy:
     by_type: dict = field(default_factory=dict)
     by_platform: dict = field(default_factory=dict)
 
-    def for_session(self, platform: Optional[str], chat_type: Optional[str]) -> "WroomResetPolicy":
+    def for_session(self, platform: Optional[str], chat_type: Optional[str]) -> WroomResetPolicy:
         """Priority: platform override > chat-type override > default (v0.20.6 order)."""
         if platform and platform in self.by_platform:
             return self.by_platform[platform]
@@ -204,6 +205,195 @@ class _ResetCommandEvent:
 
     def get_command(self) -> str:
         return "new"
+
+
+# ---------------------------------------------------------------- rotation guard request
+# ``~/.hermes/scripts/rotation-session-wilhelm.py`` measures the founder's Telegram session and,
+# past its cost threshold, drops a request here. It must NOT write ``gateway_routing``: the index
+# lives in this process's memory and is rewritten from it on the next save, so a database-side
+# reset never happened (measured: 29 requests, same session, 2 047 further messages). The request
+# is consumed here, through the native ``/new`` funnel, and cleared once a DIFFERENT session_id is
+# observed — the only proof the rotation took effect.
+
+ROTATION_REQUEST_NAME = "logs/rotation-request.json"
+
+
+def rotation_request_path() -> Path:
+    from hermes_constants import get_hermes_home
+    return Path(get_hermes_home()) / ROTATION_REQUEST_NAME
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def rotation_guard_policy() -> Optional[WroomResetPolicy]:
+    """The guard's own switch: ``session_reset.rotation_guard`` (top level or under ``gateway``),
+    default on. ``meets_threshold`` also arms the idle/daily check whenever the guard is on, so one
+    consumer covers ``seuil_cout_wilhelm`` and the timed boundaries alike."""
+    from hermes_constants import get_hermes_home
+    config_path = Path(get_hermes_home()) / "config.yaml"
+    try:
+        import hermes_yaml as yaml  # Wroom v0.23: PyYAML dropped upstream (ruamel shim)
+        cfg = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        cfg = {}
+    gw = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
+    section = cfg.get("session_reset") if isinstance(cfg.get("session_reset"), dict) else gw.get("session_reset")
+    section = section if isinstance(section, dict) else {}
+    if not _as_bool(section.get("rotation_guard"), True):
+        return None
+    tz = cfg.get("timezone") or None
+    return _policy_from_section({"mode": "idle", "idle_minutes": _env_int("SESSION_IDLE_MINUTES", 240),
+                                 "at_hour": _env_int("SESSION_RESET_HOUR", 4)}, tz, dict(os.environ))
+
+
+def _rotation_source(reason: str, platform: str, chat_id: str, chat_type: str = "dm") -> Any:
+    """A stand-in source for a bare ``/new``. The native handler derives its own key from the source,
+    so the originating chat must be carried exactly: platform + chat_id + chat_type."""
+    from gateway.session import Platform, SessionSource
+    try:
+        resolved = Platform(platform)
+    except ValueError:
+        resolved = Platform.TELEGRAM
+    source = SessionSource(platform=resolved, chat_id=chat_id, chat_type=chat_type, user_id=None)
+    source.rotation_reason = reason
+    return source
+
+
+def _source_for_entry(entry: Any, reason: str, default_platform: str = "telegram") -> Any:
+    """The entry's own origin when it is a usable messaging source, else one rebuilt from it."""
+    origin = getattr(entry, "origin", None)
+    platform = getattr(getattr(entry, "platform", None), "value", None)
+    if origin is not None and getattr(origin, "platform", None) is not None:
+        return origin
+    return _rotation_source(reason, platform or default_platform,
+                            str(getattr(entry, "chat_id", "") or ""),
+                            str(getattr(entry, "chat_type", "dm") or "dm"))
+
+
+def read_rotation_request(path: Optional[Path] = None) -> Optional[dict]:
+    """The pending guard request, or None when absent/unreadable/not a mapping. Never raises."""
+    target = path or rotation_request_path()
+    try:
+        data = json.loads(Path(target).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def clear_rotation_request(path: Optional[Path] = None, *, request: Optional[dict] = None) -> bool:
+    """Remove the pending request. With *request*, only when the file still names the same session:
+    a guard that re-requested in between must not have its request eaten."""
+    target = Path(path or rotation_request_path())
+    try:
+        if request is not None:
+            current = read_rotation_request(target)
+            if current is None or current.get("session_id") != request.get("session_id"):
+                return False
+        target.unlink()
+        return True
+    except OSError:
+        return False
+
+
+async def consume_rotation_request(
+    runner: Any, *, threshold_check: bool = False,
+    path: Optional[Path] = None,
+    policy_loader: Callable[[], Optional[WroomResetPolicy]] = rotation_guard_policy,
+) -> Optional[str]:
+    """Rotate the session a guard request names — through the native ``/new`` funnel — and clear the
+    request once the session id has actually changed. Returns the reason, or None.
+
+    ``threshold_check``: nothing is pending, so this is the timed idle/daily check the guard's own
+    consumer now owns. It only *reads* entries that exist: it never creates one. Never raises: a
+    failure is logged and the request is kept for the next turn.
+    """
+    try:
+        store = getattr(runner, "session_store", None)
+        entries = getattr(store, "_entries", None)
+        if store is None or entries is None:
+            return None
+
+        if threshold_check:
+            policy = policy_loader()
+            if policy is None or policy.mode == "none":
+                return None
+            for key, entry in list(entries.items()):
+                try:
+                    platform = getattr(getattr(entry, "platform", None), "value", None)
+                    scoped = policy.for_session(platform, getattr(entry, "chat_type", None))
+                    updated_at = getattr(entry, "updated_at", None)
+                    if updated_at is None:
+                        continue
+                    reason = reset_reason(updated_at, scoped)
+                    if reason is None:
+                        continue
+                    guard = getattr(store, "_has_active_processes_safe", None)
+                    if callable(guard) and guard(key, context="wroom_session_reset"):
+                        continue
+                    had_activity = (getattr(entry, "last_prompt_tokens", 0) or 0) > 0
+                    old_sid = getattr(entry, "session_id", None)
+                    source = _source_for_entry(entry, reason)
+                    await runner._handle_reset_command(_ResetCommandEvent(source))
+                    new_entry = entries.get(key)
+                    if new_entry is not None:
+                        new_entry.was_auto_reset = True
+                        new_entry.auto_reset_reason = reason
+                        new_entry.reset_had_activity = had_activity
+                    logger.info("Wroom session_reset: %s for %s %s -> %s", reason, key, old_sid,
+                                getattr(new_entry, "session_id", None))
+                except Exception as exc:
+                    logger.warning("Wroom session_reset: threshold reset failed for %s (kept): %s", key, exc)
+            return None
+
+        request = read_rotation_request(path)
+        if request is None:
+            return None
+
+        reason = str(request.get("reason") or "seuil_cout_wilhelm")
+        key = str(request.get("session_key") or "")
+        wanted = str(request.get("session_id") or "")
+        entry = entries.get(key)
+        if entry is None:
+            logger.info("Wroom rotation guard: %s names no routed session (%s); dropped", wanted, key)
+            clear_rotation_request(path, request=request)
+            return None
+        if wanted and str(getattr(entry, "session_id", "") or "") != wanted:
+            # The session already moved on (the guard's own next pass would say the same).
+            logger.info("Wroom rotation guard: %s already replaced by %s; request cleared",
+                        wanted, getattr(entry, "session_id", None))
+            clear_rotation_request(path, request=request)
+            return reason
+
+        guard = getattr(store, "_has_active_processes_safe", None)
+        if callable(guard) and guard(key, context="wroom_rotation_guard"):
+            logger.info("Wroom rotation guard: %s has background processes active; reset deferred", key)
+            return None
+
+        profile_type = str(request.get("profile_type") or "wilhelm")
+        source = _source_for_entry(entry, reason, str(request.get("platform") or "telegram"))
+        await runner._handle_reset_command(_ResetCommandEvent(source))
+        new_entry = entries.get(key)
+        new_sid = getattr(new_entry, "session_id", None)
+        if not new_sid or str(new_sid) == str(wanted):
+            logger.warning("Wroom rotation guard: /new left %s on %s; request kept", key, new_sid or wanted)
+            return None
+        if new_entry is not None:
+            new_entry.was_auto_reset = True
+            new_entry.auto_reset_reason = reason
+            new_entry.reset_had_activity = True
+            new_entry.guard_profile_type = profile_type
+        clear_rotation_request(path, request=request)
+        logger.info("Wroom rotation guard: %s reset for %s (%s) %s -> %s", reason, key,
+                    profile_type, wanted, new_sid)
+        return reason
+    except Exception as exc:
+        logger.warning("Wroom rotation guard check failed (request kept): %s", exc)
+        return None
 
 
 async def maybe_timed_reset(runner: Any, source: Any, session_key: str, *,
