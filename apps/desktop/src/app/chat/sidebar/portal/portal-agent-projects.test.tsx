@@ -8,10 +8,12 @@ import type { NewSessionSplitHandler } from '@/app/chat/new-session-drag'
 import { AppContextMenu } from '@/app/context-menu/app-context-menu'
 import { $contextMenu } from '@/app/context-menu/store'
 import { StableNavigateProvider } from '@/app/stable-navigate'
+import { ConfirmHost } from '@/components/confirm-host'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { I18nProvider } from '@/i18n'
 import { agentSidebarKey } from '@/store/agent-sidebar-preferences'
+import { $confirmRequest } from '@/store/confirm'
 import type * as GatewayStore from '@/store/gateway'
 import { previewInterfaceMode } from '@/store/interface-mode'
 import { $portalProjectOrderByAgent } from '@/store/portal-agent-order'
@@ -189,6 +191,7 @@ afterEach(() => {
   $activeSessionId.set(null)
   $selectedStoredSessionId.set(null)
   $startWorkSessionRequest.set(null)
+  $confirmRequest.set(null)
 })
 
 describe('PortalAgentProjects (HADESK-230)', () => {
@@ -671,6 +674,7 @@ describe('PortalAgentProjects reordering', () => {
                 searching={false}
                 sessionsByProject={new Map()}
               />
+              <ConfirmHost />
             </div>
           </TooltipProvider>
         </MemoryRouter>
@@ -731,6 +735,36 @@ describe('PortalAgentProjects reordering', () => {
     fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete project' }))
 
     expect(await screen.findByText('Delete “Alpha Renamed”?')).toBeTruthy()
+  })
+
+  it('ignores IME composition Enter while renaming but commits on a plain Enter (HADESK-570)', async () => {
+    const [alphaId] = seedProjects('Alpha')
+
+    renderProjectList({ agent: localAgent, owner: localOwner })
+
+    fireEvent.contextMenu(item('Alpha'), { button: 2 })
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Rename…' }))
+
+    const input = await screen.findByRole('textbox', { name: 'Rename Alpha' })
+
+    await waitFor(() => expect(window.document.activeElement).toBe(input))
+
+    fireEvent.change(input, { target: { value: 'Alpha Composed' } })
+
+    // Composition commits carry isComposing or the legacy VK_PROCESSKEY keyCode;
+    // neither may double as the rename shortcut.
+    fireEvent.keyDown(input, { isComposing: true, key: 'Enter' })
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 })
+
+    const projectName = () =>
+      agentPortalProjectsFor($portalAgentProjects.get(), localOwner).projects.find(p => p.id === alphaId)?.name
+
+    expect(projectName()).toBe('Alpha')
+    expect(input.isConnected).toBe(true)
+
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    await waitFor(() => expect(projectName()).toBe('Alpha Composed'))
   })
 })
 

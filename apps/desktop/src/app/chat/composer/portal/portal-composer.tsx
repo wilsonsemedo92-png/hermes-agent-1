@@ -11,10 +11,12 @@ import { AttachmentList } from '../attachments'
 import { COMPOSER_AREAS } from '../contrib'
 import { ModelPill } from '../model-pill'
 import { ReasoningPill } from '../reasoning-pill'
+import { type ComposerScope, useComposerScope } from '../scope'
 
 import { PortalPrimaryActions } from './portal-actions'
 import { PortalAttachMenu } from './portal-attach-menu'
 import { PortalDictationStrip } from './portal-dictation-strip'
+import { PortalDictationTranscript } from './portal-dictation-transcript'
 import { PortalMicButton } from './portal-mic-button'
 import { PortalMoreMenu } from './portal-more-menu'
 import { PortalPlaceholder, useCyclingPlaceholder } from './portal-placeholder'
@@ -42,6 +44,11 @@ function composerView(state: {
     showPlaceholder: state.empty && !state.dictating && !state.composing,
     showQueued: state.queued && !state.dictating
   }
+}
+
+/** The chat's actual owner: a Bot chat's scope names it even while the active profile differs. */
+function composerOwner(scope: ComposerScope, profile?: null | string) {
+  return { connectionId: scope.connectionId ?? null, profile: scope.profile || profile }
 }
 
 /**
@@ -89,12 +96,14 @@ export function PortalComposer(props: PortalComposerProps) {
   const { t } = useI18n()
   const c = t.composer
   const advanced = useStore($interfaceMode) === 'advanced'
+  const scope = useComposerScope()
+  const { connectionId: effectiveConnectionId, profile: effectiveProfile } = composerOwner(scope, profile)
   const text = useAuiState(selector => selector.composer.text)
   // A stray newline is not a draft: the editor's own scaffolding (and a Shift+Enter the person
   // then undid) must not keep the dictation card in its two-row shape.
   const empty = text.trim().length === 0
   const grown = usePortalComposerGrown(editorRef, attachments.length)
-  const agent = useAgentName(profile)
+  const agent = useAgentName(effectiveProfile, effectiveConnectionId)
   const [touched, setTouched] = useState(false)
   const dictating = dictation.status !== 'idle'
   const { announce, region } = props
@@ -127,6 +136,7 @@ export function PortalComposer(props: PortalComposerProps) {
   const queued = queuedPrompts[0]
   const view = composerView({ attachments: attachments.length, composing, dictating, empty, queued: Boolean(queued) })
   const placeholder = useCyclingPlaceholder({
+    agent,
     scopeKey,
     stopped: touched || !empty || attachments.length > 0 || dictating || conversation.active || busy
   })
@@ -134,7 +144,12 @@ export function PortalComposer(props: PortalComposerProps) {
   if (conversation.active) {
     return (
       <div className="portal-composer-body" data-slot="portal-composer-body" data-voice-active>
-        <PortalVoiceStrip conversation={conversation} disabled={disabled} profile={profile} />
+        <PortalVoiceStrip
+          connectionId={effectiveConnectionId}
+          conversation={conversation}
+          disabled={disabled}
+          profile={effectiveProfile}
+        />
         {region}
       </div>
     )
@@ -233,16 +248,20 @@ export function PortalComposer(props: PortalComposerProps) {
           </div>
         </div>
       )}
+      {/* The streamed words ride in above the strip; the draft stays in the editor above them. */}
       {dictating && (
-        <PortalDictationStrip
-          activity={dictation.activity}
-          cancel={() => {
-            announce(c.dictationCanceled)
-            dictation.cancel()
-          }}
-          onStop={dictation.stop}
-          onStopAndSend={dictation.stopAndSend}
-        />
+        <>
+          <PortalDictationTranscript live={dictation.status === 'recording'} partial={dictation.activity.partial} />
+          <PortalDictationStrip
+            activity={dictation.activity}
+            cancel={() => {
+              announce(c.dictationCanceled)
+              dictation.cancel()
+            }}
+            onStop={dictation.stop}
+            onStopAndSend={dictation.stopAndSend}
+          />
+        </>
       )}
       <ContribSlot area={COMPOSER_AREAS.bottom} />
       {region}
