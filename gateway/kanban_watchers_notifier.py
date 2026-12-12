@@ -416,7 +416,12 @@ def _fmt_completed(ev, n) -> tuple:
         wake_handoff = _first_line(str(payload_summary), 200)
     elif n.task and n.task.result:
         wake_handoff = _first_line(n.task.result, 160)
-    handoff = f"\n{wake_handoff}" if wake_handoff is not None else ""
+    # A card that closes with no summary must SAY so: a silent ping or a bare
+    # "Résultat : None" is exactly the "alors ?" the creator had to chase.
+    # The explicit line stays out of ``wake_handoff`` so the wake turn is not
+    # seeded with a fake result.
+    handoff = (f"\nRésultat : {wake_handoff}" if wake_handoff is not None
+               else f"\nRésumé manquant (carte {n.task_id}).")
     return t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
 
 
@@ -530,6 +535,7 @@ class _KanbanNotification:
         self.board_tag = t("gateway.kanban.ping.board_tag", board=self.board_slug) if self.board_slug else ""
         # Attribute the ping to the worker that did the work.
         tag = t("gateway.kanban.ping.assignee_tag", assignee=task.assignee) if task and task.assignee else ""
+        self.assignee_tag = tag
         self.head = t("gateway.kanban.ping.head", board_tag=self.board_tag, assignee_tag=tag, task_id=self.task_id)
         # The wake self-post path needs the key even when every event was skipped.
         self.sub_key = (sub["task_id"], sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
