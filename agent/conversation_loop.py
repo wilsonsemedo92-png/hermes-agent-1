@@ -1500,6 +1500,7 @@ class _LoopState:
     failed: bool = False
     codex_ack_continuations: int = 0
     length_continue_retries: int = 0
+    stub_continuations: int = 0
     # Backstop for the refunding restarts (redirect / rebuilt-for-fallback). Unlike
     # ``retry_count`` (rebound to 0 each iteration) this survives across iterations until a
     # response arrives, so a runaway interrupt/redirect that keeps re-arming a restart flag

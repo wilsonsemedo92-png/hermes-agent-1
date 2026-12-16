@@ -38,6 +38,7 @@ class ResponseCheckVerdict:
     retry_count: Any
     compression_attempts: Any
     length_continue_retries: Any
+    stub_continuations: Any
     truncated_response_parts: Any
     truncated_tool_call_retries: Any
     _preflight_compression_blocked: Any
@@ -95,7 +96,7 @@ def check_api_response(
     agent: Any, *, response: Any, _retry: Any, thinking_spinner: Any, messages: Any,
     api_messages: Any, api_kwargs: Any, active_system_prompt: Any, conversation_history: Any,
     finish_reason: Any, retry_count: Any, max_retries: Any, compression_attempts: Any,
-    max_compression_attempts: Any, length_continue_retries: Any, truncated_response_parts: Any,
+    max_compression_attempts: Any, length_continue_retries: Any, stub_continuations: Any, truncated_response_parts: Any,
     truncated_tool_call_retries: Any, current_turn_user_idx: Any, api_call_count: Any,
     api_request_id: Any, api_start_time: Any, effective_task_id: Any, turn_id: Any,
     _preflight_compression_blocked: Any, _last_preflight_pressure: Any,
@@ -111,6 +112,7 @@ def check_api_response(
             active_system_prompt=active_system_prompt, finish_reason=finish_reason,
             retry_count=retry_count, compression_attempts=compression_attempts,
             length_continue_retries=length_continue_retries,
+            stub_continuations=stub_continuations,
             truncated_response_parts=truncated_response_parts,
             truncated_tool_call_retries=truncated_tool_call_retries,
             _preflight_compression_blocked=_preflight_compression_blocked,
@@ -188,12 +190,14 @@ def check_api_response(
             api_call_count=api_call_count, effective_task_id=effective_task_id,
             current_turn_user_idx=current_turn_user_idx,
             length_continue_retries=length_continue_retries,
+            stub_continuations=stub_continuations,
             truncated_response_parts=truncated_response_parts,
             truncated_tool_call_retries=truncated_tool_call_retries, retry_count=retry_count,
             compression_attempts=compression_attempts,
         )
         messages = _tv.messages
         length_continue_retries = _tv.length_continue_retries
+        stub_continuations = _tv.stub_continuations
         truncated_response_parts = _tv.truncated_response_parts
         truncated_tool_call_retries = _tv.truncated_tool_call_retries
         retry_count = _tv.retry_count
