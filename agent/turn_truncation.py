@@ -203,6 +203,7 @@ class TruncationVerdict:
     result: Optional[dict[str, Any]]
     messages: list[dict[str, Any]]
     length_continue_retries: int
+    stub_continuations: int
     truncated_response_parts: list[tuple[str, bool]]
     truncated_tool_call_retries: int
     retry_count: int
@@ -311,6 +312,34 @@ def _content_filter_fallback(st: _Trunc, _retry: TurnRetryState) -> Optional[Tru
     return None
 
 
+def _stub_stream_fallback(st: _Trunc, _retry: TurnRetryState) -> Optional[TruncationVerdict]:
+    """After one grace continuation, move an unclean stream cut to the next provider."""
+    if not (st.is_stub and not getattr(st.response, "_clean_eof", False) and st.stub_continuations >= 1):
+        return None
+    agent = st.agent
+    if not agent._try_activate_fallback(reason=FailoverReason.timeout):
+        return None
+    from agent.conversation_loop import _arm_fallback_restart
+
+    agent._vprint(f"{agent.log_prefix}Stream interrupted again — switching to the next provider.", diagnostic=True)
+    _arm_fallback_restart(agent, st.messages, None, _retry)
+    if st.truncated_response_parts:
+        st.messages = agent._get_messages_up_to_last_assistant(st.messages)
+    for fragment in st.messages:
+        if isinstance(fragment, dict):
+            fragment.pop("_length_continuation_fragment", None)
+            fragment.pop("_length_continuation_nudge", None)
+    agent._session_messages = st.messages
+    st.length_continue_retries = 0
+    st.stub_continuations = 0
+    st.truncated_response_parts = []
+    st.retry_count = 0
+    st.compression_attempts = 0
+    _retry.primary_recovery_attempted = False
+    _retry.restart_with_rebuilt_messages = True
+    return st.done("break")
+
+
 def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -> TruncationVerdict:
     """Text truncation (no tool calls): append the fragment + a continuation nudge (up to
     4), then the ceiling exit that drops the fragment trail and keeps the stitched partial.
@@ -320,8 +349,12 @@ def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -
 
     agent = st.agent
     messages = st.messages
-    st.length_continue_retries += 1
-    n = st.length_continue_retries
+    if st.is_stub and not getattr(st.response, "_clean_eof", False):
+        st.stub_continuations += 1
+        n, limit = st.stub_continuations, 1
+    else:
+        st.length_continue_retries += 1
+        n, limit = st.length_continue_retries, 4
     _interim_content = getattr(assistant_message, "content", None)
     if not _interim_content and not st.is_stub:
         # Thinking-only truncation: continuing with thinking ON re-burns the budget.
@@ -333,7 +366,7 @@ def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -
         st.truncated_response_parts.append((_interim_content, st.is_stub))
 
     filled = st.window_filled
-    if n < 4 and filled is None:
+    if (n <= limit if st.is_stub and not getattr(st.response, "_clean_eof", False) else n < limit) and filled is None:
         _dropped_tools = getattr(st.response, "_dropped_tool_names", None)
         if st.is_stub and _dropped_tools:
             agent._vprint(
@@ -341,7 +374,7 @@ def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -
                 f"tool-call ({', '.join(_dropped_tools[:3])}) — requesting chunked retry ({n}/4)...", diagnostic=True,
             )
         elif st.is_stub:
-            agent._vprint(f"{agent.log_prefix}↻ Stream interrupted — requesting continuation ({n}/4)...", diagnostic=True)
+            agent._vprint(f"{agent.log_prefix}↻ Stream interrupted — requesting one continuation...", diagnostic=True)
         else:
             agent._vprint(f"{agent.log_prefix}↻ Requesting continuation ({n}/4)...", diagnostic=True)
         append_message(messages, {
@@ -417,7 +450,12 @@ def _retry_truncated_tool_call(st: _Trunc, api_kwargs: Any) -> TruncationVerdict
     a real output-cap truncation needs it, harmless for a network stall — else refuse to
     execute incomplete arguments."""
     agent = st.agent
-    if st.truncated_tool_call_retries < 4:
+    if st.is_stub and not getattr(st.response, "_clean_eof", False):
+        st.stub_continuations += 1
+        if st.stub_continuations <= 1:
+            agent._buffer_vprint("Stream interrupted mid tool-call — requesting one retry.")
+            return st.done("continue")
+    elif st.truncated_tool_call_retries < 4:
         st.truncated_tool_call_retries += 1
         n = st.truncated_tool_call_retries
         if st.is_stub:
@@ -463,7 +501,7 @@ def _retry_truncated_tool_call(st: _Trunc, api_kwargs: Any) -> TruncationVerdict
 def recover_from_truncation(
     agent: Any, response: Any, finish_reason: str, _retry: TurnRetryState, *,
     messages: list[dict[str, Any]], conversation_history: Any, api_kwargs: Any, api_call_count: int,
-    effective_task_id: Any, current_turn_user_idx: Any, length_continue_retries: int,
+    effective_task_id: Any, current_turn_user_idx: Any, length_continue_retries: int, stub_continuations: int = 0,
     truncated_response_parts: list[tuple[str, bool]], truncated_tool_call_retries: int, retry_count: int,
     compression_attempts: int,
 ) -> TruncationVerdict:
@@ -475,7 +513,7 @@ def recover_from_truncation(
         agent=agent, response=response, finish_reason=finish_reason,
         conversation_history=conversation_history, api_call_count=api_call_count,
         effective_task_id=effective_task_id, current_turn_user_idx=current_turn_user_idx,
-        messages=messages, length_continue_retries=length_continue_retries,
+        messages=messages, length_continue_retries=length_continue_retries, stub_continuations=stub_continuations,
         truncated_response_parts=truncated_response_parts,
         truncated_tool_call_retries=truncated_tool_call_retries, retry_count=retry_count,
         compression_attempts=compression_attempts,
@@ -544,6 +582,9 @@ def recover_from_truncation(
         return st.end_turn(user_response, error)
 
     if agent.api_mode in _CONTINUABLE_MODES:
+        sf = _stub_stream_fallback(st, _retry)
+        if sf is not None:
+            return sf
         cf = _content_filter_fallback(st, _retry)
         if cf is not None:
             return cf

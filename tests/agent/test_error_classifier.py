@@ -16,6 +16,7 @@ from agent.error_classifier import (
     _classify_402,
 )
 from tests.hermes_cli.anon_portal import make_jwt
+from agent.turn_recovery import _TRANSPORT_FAILURE_REASONS
 
 
 # ── Helper: mock API errors ────────────────────────────────────────────
@@ -65,6 +66,17 @@ class TestClassifiedError:
 
         e3 = ClassifiedError(reason=FailoverReason.billing)
         assert e3.is_auth is False
+
+    def test_server_errors_are_transport_failures_for_the_bounded_cascade(self):
+        assert FailoverReason.server_error in _TRANSPORT_FAILURE_REASONS
+        assert FailoverReason.timeout in _TRANSPORT_FAILURE_REASONS
+        assert FailoverReason.overloaded in _TRANSPORT_FAILURE_REASONS
+        assert FailoverReason.rate_limit not in _TRANSPORT_FAILURE_REASONS
+
+    def test_empty_provider_response_falls_back_and_retries(self):
+        result = classify_api_error(Exception("Provider returned an empty response"))
+        assert result.should_fallback is True
+        assert result.retryable is True
 
 
 
@@ -481,6 +493,13 @@ class TestClassifyApiError:
         e = MockAPIError("Bad Gateway", status_code=502)
         result = classify_api_error(e)
         assert result.reason == FailoverReason.server_error
+
+    def test_empty_provider_response_is_fallback_eligible(self):
+        e = MockAPIError("provider returned an empty response", status_code=500)
+        result = classify_api_error(e)
+        assert result.reason == FailoverReason.server_error
+        assert result.retryable is True
+        assert result.should_fallback is True
 
     def test_503_overloaded(self):
         e = MockAPIError("Service Unavailable", status_code=503)

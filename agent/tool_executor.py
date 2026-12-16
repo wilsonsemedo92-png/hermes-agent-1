@@ -1277,6 +1277,7 @@ class _ToolOutcome:
     is_error: bool
     blocked: bool
     data_use: frozenset[str] = frozenset()
+    effect_disposition: str | None = None
 
 
 def _start_order_gate_timeout(batch_timeout: float | None) -> float:
@@ -1522,7 +1523,7 @@ class _ConcurrentBatch:
 
     def run(self) -> None:
         """Dispatch the runnable calls on a daemon pool and wait for the batch."""
-        runnable = [i for i, pc in enumerate(self.parsed_calls) if pc.parse_error is None]
+        runnable = [i for i, pc in enumerate(self.parsed_calls) if pc.parse_error is None and self.results[i] is None]
         if not runnable:
             return
         deadline = time.monotonic() + self.timeout_s if self.timeout_s is not None else None
@@ -1578,7 +1579,7 @@ def _append_batch_results(agent, messages: list, effective_task_id: str, batch: 
             )
         else:
             ref, function_result, tool_duration, is_error, blocked = r.ref, r.result, r.duration, r.is_error, r.blocked
-            effect_disposition = "none" if blocked else None
+            effect_disposition = r.effect_disposition if r is not None else ("none" if blocked else None)
             if pc.parse_error is not None:
                 ref.emit_invalid_arguments(agent, r.result)
         committed = _commit_tool_result(
@@ -1621,6 +1622,14 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         return
 
     parsed_calls = [_parse_tool_call(agent, tc) for tc in tool_calls]
+    from agent.turn_replay_guard import is_uncertain_replay, refusal_result_data
+    since_index = next((i for i in range(len(messages) - 1, -1, -1)
+                        if isinstance(messages[i], dict) and messages[i].get("role") == "user"), 0)
+    replay_refusals = {
+        i: refusal_result_data(pc.name, "résultat précédent inconnu")
+        for i, pc in enumerate(parsed_calls)
+        if pc.parse_error is None and is_uncertain_replay(pc.tool_call, messages, since_index)
+    }
 
     tool_names_str = ", ".join(pc.name for pc in parsed_calls)
     if _tool_progress_enabled(agent):
@@ -1631,6 +1640,9 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
 
     timeout_s = batch_deadline(_resolve_concurrent_tool_timeout(), parsed_calls)
     batch = _ConcurrentBatch(agent, messages, effective_task_id, parsed_calls, timeout_s)
+    for i, refusal in replay_refusals.items():
+        batch.results[i] = _ToolOutcome(parsed_calls[i].ref(effective_task_id), refusal["content"], 0.0, True, True,
+                                        effect_disposition=refusal["effect_disposition"])
     agent._current_tool = tool_names_str
     agent._touch_activity(f"executing {num_tools} tools concurrently: {tool_names_str}")
 
@@ -1931,6 +1943,16 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
         ref = pc.ref(effective_task_id)
         if pc.parse_error is not None:
             if not _append_invalid_arguments_result(agent, messages, ref, pc.parse_error):
+                return
+            continue
+        from agent.turn_replay_guard import is_uncertain_replay, refusal_result_data
+        since_index = next((j for j in range(len(messages) - 1, -1, -1)
+                            if isinstance(messages[j], dict) and messages[j].get("role") == "user"), 0)
+        if is_uncertain_replay(tool_call, messages, since_index):
+            refusal = refusal_result_data(ref.name, "résultat précédent inconnu")
+            if _commit_tool_result(agent, messages, ref, refusal["content"], budget=_tool_budget,
+                                   tool_duration=0.0, is_error=True, blocked=True,
+                                   effect_disposition=refusal["effect_disposition"]) is None:
                 return
             continue
 
