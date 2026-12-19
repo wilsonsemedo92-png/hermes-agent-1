@@ -328,6 +328,46 @@ def _hash_file(path: Path) -> Optional[str]:
         return None
 
 
+def _orphan_worktree_gitdir(working_dir: str) -> Optional[str]:
+    """The ``gitdir:`` target of ``<dir>/.git`` when it is a worktree link that no longer exists.
+
+    A worktree pruned behind our back leaves ``.git`` pointing at a missing admin directory:
+    every Git call made *about* that directory then dies with ``fatal: not a git repository``,
+    twenty-five times a day, with nothing to roll back. Returning the dead target lets the caller
+    switch to the parent repository or record an honest partial entry instead.
+    """
+    dot_git = Path(working_dir) / ".git"
+    try:
+        if not dot_git.is_file():
+            return None
+        text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    target = text[len("gitdir:"):].strip()
+    if not target:
+        return None
+    path = Path(target) if os.path.isabs(target) else Path(working_dir) / target
+    return None if path.exists() else str(path)
+
+
+def _enclosing_repo_root(working_dir: str) -> Optional[str]:
+    """Nearest ancestor directory that is a *usable* Git repository root.
+
+    A ``.git`` directory always counts; a ``.git`` file counts only when the gitdir it points at
+    still exists (a stale worktree link is the very case this refuses to walk into).
+    """
+    current = Path(_normalize_path(working_dir)).parent
+    for candidate in (current, *current.parents):
+        marker = candidate / '.git'
+        if marker.is_dir():
+            return str(candidate)
+        if marker.is_file() and _orphan_worktree_gitdir(str(candidate)) is None:
+            return str(candidate)
+    return None
+
+
 def _load_ledger(store: Path, dir_hash: str) -> dict[str, dict]:
     """Load the agent-write ledger: {relpath: {"sha256": ..., "ts": ...}}.
 
@@ -488,10 +528,19 @@ def _run_git(
         stdout = os.fsdecode(result.stdout) if "-z" in args else result.stdout.strip()
         stderr = result.stderr.decode("utf-8", errors="replace").strip() if "-z" in args else result.stderr.strip()
         if not ok and result.returncode not in allowed_returncodes:
-            logger.error(
-                "Git command failed: %s (rc=%d) stderr=%s",
-                " ".join(cmd), result.returncode, stderr,
-            )
+            orphan_gitdir = _orphan_worktree_gitdir(str(working_dir))
+            if orphan_gitdir is not None and "not a git repository" in stderr:
+                # Named once, at WARNING, with the cause: an ERROR per call said nothing about why
+                # and buried the only fact that mattered (the worktree's gitdir is gone).
+                logger.warning(
+                    "Git command failed: %s (rc=%d) — %s is an orphan worktree (gitdir gone: %s)",
+                    " ".join(cmd), result.returncode, working_dir, orphan_gitdir,
+                )
+            else:
+                logger.error(
+                    "Git command failed: %s (rc=%d) stderr=%s",
+                    " ".join(cmd), result.returncode, stderr,
+                )
         return ok, stdout, stderr
     except subprocess.TimeoutExpired:
         msg = f"git timed out after {timeout}s: {' '.join(cmd)}"
@@ -942,6 +991,30 @@ class CheckpointManager:
     # Public API
     # ------------------------------------------------------------------
 
+    def _record_partial_checkpoint(self, working_dir: str, orphan_gitdir: str, reason: str) -> None:
+        """Record that this turn has no Git snapshot, instead of failing silently.
+
+        A path-based ``partial: true`` ledger entry plus one visible WARNING: the bytes are on disk,
+        rollback cannot restore them, and the person must be told that rather than discover it.
+        """
+        try:
+            from agent.checkpoints.pruning import store_lock
+
+            with store_lock(_resolve_checkpoint_base()):
+                store = _store_path()
+                dir_hash = self._ledger_key(working_dir)
+                ledger = _load_ledger(store, dir_hash)
+                ledger["__partial__"] = {
+                    "partial": True, "reason": reason, "ts": time.time(),
+                    "working_dir": working_dir, "missing_gitdir": orphan_gitdir,
+                }
+                _save_ledger(store, dir_hash, ledger)
+        except Exception:
+            logger.debug("Checkpoint: partial entry not recorded for %s", working_dir, exc_info=True)
+        logger.warning(
+            "Checkpoint: no snapshot for %s — its worktree gitdir is gone (%s); this turn's writes "
+            "are on disk but cannot be rolled back (reason=%s)", working_dir, orphan_gitdir, reason)
+
     def record_agent_write(self, file_path: str) -> None:
         """Record the content hash of a file Hermes just successfully wrote.
 
@@ -1048,6 +1121,21 @@ class CheckpointManager:
             return False
 
         abs_dir = str(_normalize_path(working_dir))
+
+        # A worktree whose admin dir was pruned leaves ``.git`` pointing nowhere: every Git call
+        # about it fails ``rc=128`` and the turn ends with nothing to roll back. Snapshot the
+        # enclosing repository instead, or say so plainly when there is none.
+        orphan_gitdir = _orphan_worktree_gitdir(abs_dir)
+        if orphan_gitdir is not None:
+            parent = _enclosing_repo_root(abs_dir)
+            if parent is not None:
+                logger.warning(
+                    "Checkpoint: %s is a worktree whose gitdir is gone (%s); snapshotting the "
+                    "parent repository %s instead", abs_dir, orphan_gitdir, parent)
+                abs_dir = parent
+            else:
+                self._record_partial_checkpoint(abs_dir, orphan_gitdir, reason)
+                return False
 
         # Skip root, home, and other overly broad directories
         if _too_broad(abs_dir):
