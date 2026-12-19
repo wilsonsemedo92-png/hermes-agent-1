@@ -6,6 +6,7 @@ receipt, ended or not, was restored into the live registry on each boot. The tur
 running (#106742); the row ends once it settles, through the epoch-fenced viewer-close path.
 """
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -462,12 +463,18 @@ async def test_a_watch_match_after_close_and_restart_is_noted_on_the_ended_sessi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source, finished, stopped', [('oneshot', False, True), ('oneshot', True, False), ('gui', False, False)])
-async def test_a_killed_oneshot_client_stops_its_running_turn(tmp_path, monkeypatch, source, finished, stopped):
-    """A one-shot client killed without a Stop never reattaches: its running turn is interrupted. A finished
-    one-shot turn and interactive sources (#106742) are left alone."""
+@pytest.mark.parametrize('source, finished, client_gone, stopped',
+                         [('oneshot', False, None, False), ('oneshot', False, 'interrupt', True),
+                          ('oneshot', True, 'interrupt', False), ('gui', False, None, False)])
+async def test_a_killed_oneshot_client_stops_its_running_turn(tmp_path, monkeypatch, source, finished, client_gone,
+                                                             stopped):
+    """A one-shot client killed without a Stop never reattaches: its running turn KEEPS running (default,
+    ``gateway.oneshot_client_gone: detach``) and only an explicit Stop ends it. ``interrupt`` restores the
+    legacy Stop-here behaviour; a finished one-shot turn and interactive sources (#106742) are left alone."""
     import gateway.session_finite as finite
     from gateway.session_controls import AuthorityConnection
+    if client_gone is not None:
+        (tmp_path / 'config.yaml').write_text(json.dumps({'gateway': {'oneshot_client_gone': client_gone}}))
     from gateway.session_local import create_local_session
 
     _capture_timers(monkeypatch)
@@ -499,7 +506,11 @@ async def test_a_killed_oneshot_client_stops_its_running_turn(tmp_path, monkeypa
         await async_wait_until(lambda: authority._handle(ref).execution_state == 'idle')
 
     await viewer.close()  # killed client: no Stop, no end_reason
-    assert stops == ([generation] if stopped else [])
+    assert stops == ([generation] if stopped else []), 'stops'
+    if not finished and not stopped:
+        # Default: the dropped client left the turn running; it settles on its own instead of dying.
+        release.set()
+        await async_wait_until(lambda: authority._handle(ref).execution_state == 'idle')
     release.set()
 
 

@@ -1242,9 +1242,27 @@ class AuthorityConnection:
         finally:
             self._release()
 
+    def _oneshot_client_gone_action(self) -> str:
+        """``gateway.oneshot_client_gone``: 'detach' (default) keeps a one-shot turn running when its
+        only client drops; 'interrupt' is the legacy 'a client left, so Stop it' behaviour."""
+        try:
+            from hermes_cli.config_effective import load_user_config_effective
+            from gateway.session_local import profile_env_scope
+            home = authority_persistence(self.authority).scope.profile_dir
+            with profile_env_scope(home):
+                config = load_user_config_effective(home / 'config.yaml')
+            value = (config.get('gateway') or {}).get('oneshot_client_gone')
+        except Exception:  # an unreadable config keeps the tolerant default, never the destructive one
+            return 'detach'
+        return 'interrupt' if str(value or '').strip().lower() == 'interrupt' else 'detach'
+
     async def _stop_orphaned_oneshot(self, ref, subscription):
-        """A one-shot run's only client dropped without a Stop (SIGKILL, crash): it never reattaches,
-        so stop the running turn as its Ctrl+C would. Interactive sessions keep running detached."""
+        """A one-shot run's only client dropped without a Stop (SIGKILL, crash): it never reattaches.
+
+        The turn is NOT the client's casualty: it keeps running and commits its result to the
+        transcript, which a fresh session reads back through ``prompt.receipt``. Stopping is a
+        person's Stop (``session.interrupt``), not a side effect of a dropped socket.
+        ``gateway.oneshot_client_gone: interrupt`` restores the legacy Stop-here behaviour."""
         try:
             live = self.authority.sessions.get(ref.session_id)
             source = getattr(live, 'source', None)
@@ -1266,9 +1284,13 @@ class AuthorityConnection:
             if live is None or set(live.subscribers) != {subscription}:
                 return
             handle = self.authority._handle(ref)
-            if handle.execution_state == 'running':
-                await self.interrupt(ref, {'execution_generation': handle.execution_generation})
-                logger.info('client_gone session=%s source=oneshot action=interrupt', ref.session_id)
+            if handle.execution_state != 'running':
+                return
+            if await asyncio.to_thread(self._oneshot_client_gone_action) == 'detach':
+                logger.info('client_gone session=%s source=oneshot action=detach turn=kept', ref.session_id)
+                return
+            await self.interrupt(ref, {'execution_generation': handle.execution_generation})
+            logger.info('client_gone session=%s source=oneshot action=interrupt', ref.session_id)
         except Exception:  # a failed stop must not keep this socket's sessions attached
             logger.warning('client_gone stop failed session=%s', ref.session_id, exc_info=True)
 
